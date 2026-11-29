@@ -2834,16 +2834,32 @@ sync_live_auth_to_profile_snapshot() {
   # and check the identity on that copy, so what lands in the snapshot is
   # exactly what was checked (SP-2629).
   # Returns 1 when the live file is not this account's, 2 when saving failed.
+  # Without meta.json there is no identity to check against: never save blind.
+  if [[ ! -f "$meta_path" ]]; then
+    note "'$profile_name' has no meta.json — skipped snapshot sync"
+    return 1
+  fi
   local captured
   captured=$(mktemp "$auth_path.sync.XXXXXX") || return 2
   if ! cp "$AUTH_FILE" "$captured" 2>/dev/null; then
     rm -f "$captured"
+    if [[ -e "$AUTH_FILE" ]]; then
+      note "could not read the live auth.json to save it to '$profile_name'"
+      return 2
+    fi
     note "live auth.json disappeared — skipped snapshot sync for '$profile_name'"
     return 1
   fi
-  if [[ -f "$meta_path" ]] && ! live_auth_matches_profile "$captured" "$meta_path"; then
+  if ! live_auth_matches_profile "$captured" "$meta_path"; then
     rm -f "$captured"
     note "live auth.json does not belong to '$profile_name' — skipped snapshot sync"
+    return 1
+  fi
+  # Never replace a newer chain with an older one: a refresh that saved the
+  # snapshot but failed to update live auth leaves a spent token live.
+  if [[ -f "$auth_path" ]] && auth_is_older "$captured" "$auth_path"; then
+    rm -f "$captured"
+    note "live auth.json is older than '$profile_name' snapshot — kept the snapshot"
     return 1
   fi
   if ! { chmod 600 "$captured" && mv -f "$captured" "$auth_path"; }; then
@@ -2852,6 +2868,32 @@ sync_live_auth_to_profile_snapshot() {
     return 2
   fi
   write_meta_file "$profile_name" "$auth_path" "$meta_path" || return 2
+}
+
+# True when $1's last_refresh is strictly older than $2's (both present).
+auth_is_older() {
+  python3 -I -S -X utf8 - "$1" "$2" <<'PY'
+import datetime as dt
+import json
+import re
+import sys
+
+
+def stamp(path):
+    try:
+        raw = json.load(open(path)).get('last_refresh')
+    except Exception:
+        return None
+    m = re.match(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?', str(raw or ''))
+    if not m:
+        return None
+    base = dt.datetime.strptime(m.group(1), '%Y-%m-%dT%H:%M:%S')
+    return base + dt.timedelta(microseconds=int((m.group(2) or '0')[:6].ljust(6, '0')))
+
+
+a, b = stamp(sys.argv[1]), stamp(sys.argv[2])
+raise SystemExit(0 if a and b and a < b else 1)
+PY
 }
 
 # The profile the live auth.json belongs to: a byte-identical snapshot, or the
@@ -2885,10 +2927,12 @@ refresh_tokens_python() {
   # $4: when refreshing the live file, the profile snapshot that gets the
   # rotated chain first, so it survives whatever then happens to live auth.
   local snapshot_path=${4:-}
+  # $5: that profile's meta.json; the refresh refuses auth from another account.
+  local expect_meta=${5:-}
   python3 -I -S -X utf8 - "$auth_path" "$mode" "$profile_name" \
     "${CODEX_AUTH_TOKEN_URL:-$DEFAULT_TOKEN_URL}" \
     "${CODEX_AUTH_OAUTH_CLIENT_ID:-$DEFAULT_OAUTH_CLIENT_ID}" \
-    "$DEFAULT_REFRESH_TOKENS_MIN_VALID_SECONDS" "$snapshot_path" <<'PY'
+    "$DEFAULT_REFRESH_TOKENS_MIN_VALID_SECONDS" "$snapshot_path" "$expect_meta" <<'PY'
 import base64
 import datetime as dt
 import json
@@ -2898,12 +2942,21 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-auth_path, mode, profile_name, token_url, client_id, min_valid, snapshot_path = sys.argv[1:8]
+auth_path, mode, profile_name, token_url, client_id, min_valid, snapshot_path, expect_meta = sys.argv[1:9]
 path = Path(auth_path)
 obj = json.loads(path.read_text())
 tokens = obj.get('tokens') if isinstance(obj, dict) else None
 if not isinstance(tokens, dict) or not tokens.get('refresh_token'):
     raise SystemExit(f"No refresh token in {auth_path}")
+# The bytes just read are the ones that get rotated: check them, not an
+# earlier read (SP-2629 round 3).
+if expect_meta:
+    try:
+        expected_account = json.loads(Path(expect_meta).read_text()).get('accountId')
+    except Exception:
+        expected_account = None
+    if expected_account and tokens.get('account_id') != expected_account:
+        raise SystemExit(f"Live auth.json is no longer the account of '{profile_name}'; nothing rotated")
 
 
 def jwt_exp(token):
@@ -2998,7 +3051,11 @@ def write_private(target_path, data):
 # (SP-2629): the old token is already spent, so losing this write loses the
 # account.
 if snapshot_path:
-    write_private(Path(snapshot_path), obj)
+    try:
+        write_private(Path(snapshot_path), obj)
+    except OSError as exc:
+        # Still publish live below: that copy must not be lost too.
+        print(f"warning: could not write {snapshot_path} ({exc}); the new tokens are only in live auth", file=sys.stderr)
 
 # If a concurrent Codex session rewrote the file between our read and this
 # write (different refresh token or account), don't clobber it — park the
@@ -3054,7 +3111,7 @@ refresh_tokens_for_profile() {
     # The rotated chain lands in the snapshot first, then live. If another
     # account was put live meanwhile (a manual codex login), the sync below
     # refuses to save it as this profile (SP-2629).
-    result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" "$auth_path" 2>"$error_file") || status=$?
+    result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" "$auth_path" "$meta_path" 2>"$error_file") || status=$?
     if [[ $status -eq 0 ]] && ! sync_live_auth_to_profile_snapshot "$profile_name" 2>/dev/null; then
       note "Live auth.json is no longer '$profile_name'; its snapshot keeps the rotated tokens"
       write_meta_file "$profile_name" "$auth_path" "$meta_path"
@@ -3340,7 +3397,11 @@ touch_restore() {
       note "Could not fully restore the original Codex auth state; check $AUTH_FILE"
     fi
   fi
-  rm -f "$TOUCH_AUTH_BACKUP" "$TOUCH_MARKER_BACKUP"
+  if [[ $rc -eq 0 ]]; then
+    rm -f "$TOUCH_AUTH_BACKUP" "$TOUCH_MARKER_BACKUP"
+  elif [[ $TOUCH_HAD_AUTH -eq 1 ]]; then
+    note "The auth.json from before touch is kept at $TOUCH_AUTH_BACKUP"
+  fi
   TOUCH_ARMED=0
   trap 'exit 130' INT
   trap 'exit 143' TERM
