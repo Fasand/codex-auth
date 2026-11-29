@@ -4,7 +4,7 @@ Newest releases go at the top.
 
 ## 0.13.2 - 2026-11-29
 
-- Security: every embedded Python helper now runs with `python3 -I`, so a `json.py`, `base64.py` or similar file in the directory you run `codex-auth` from can no longer execute with access to your saved credentials. `PYTHON*` environment variables and the user site directory are ignored too.
+- Security: every embedded Python helper now runs with `python3 -I -S -X utf8`, so a `json.py`, `base64.py` or similar file in the directory you run `codex-auth` from can no longer execute with access to your saved credentials. `PYTHON*` environment variables, `site` and `.pth` startup hooks are ignored too, and output is always UTF-8.
 
 ## 0.13.1 - 2026-11-26
 

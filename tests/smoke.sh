@@ -145,7 +145,7 @@ make_jwt() {
   local iat=${4:-1770000000}
   local aud=${5:-https://api.openai.com/v1}
   local auth_provider=${6:-password}
-  python3 - "$email" "$subject" "$exp" "$iat" "$aud" "$auth_provider" <<'PY'
+  python3 -I -S - "$email" "$subject" "$exp" "$iat" "$aud" "$auth_provider" <<'PY'
 import base64
 import json
 import sys
@@ -299,7 +299,7 @@ start_mock_usage_server() {
   local port_file=$1
   local fail_tokens=${2:-}
   local bare_tokens=${3:-}
-  python3 -u - "$port_file" "$fail_tokens" "$bare_tokens" >/dev/null 2>&1 <<'PY' &
+  python3 -I -S -u - "$port_file" "$fail_tokens" "$bare_tokens" >/dev/null 2>&1 <<'PY' &
 import http.server
 import json
 import os
@@ -612,7 +612,7 @@ JSON
 
   CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="$usage_url" /bin/bash "$ROOT_DIR/bin/codex-auth" save alpha >/dev/null
 
-  python3 - "$home_dir/accounts/profiles/alpha/meta.json" <<'PY' || fail "expected meta.json to track both token expirations"
+  python3 -I -S - "$home_dir/accounts/profiles/alpha/meta.json" <<'PY' || fail "expected meta.json to track both token expirations"
 import json
 import sys
 meta = json.load(open(sys.argv[1]))
@@ -655,7 +655,7 @@ JSON
 
   cmp -s "$saved_alpha" "$home_dir/auth.json" \
     || fail "switch away and back must restore account alpha's snapshot byte-for-byte"
-  python3 - "$home_dir/auth.json" <<'PY' || fail "restored live auth.json must carry alpha's original refresh token"
+  python3 -I -S - "$home_dir/auth.json" <<'PY' || fail "restored live auth.json must carry alpha's original refresh token"
 import json, sys
 tokens = json.load(open(sys.argv[1]))["tokens"]
 assert tokens["refresh_token"] == "refresh_alpha_R1", tokens.get("refresh_token")
@@ -691,7 +691,7 @@ test_switch_warns_when_restored_snapshot_token_is_expired() {
   NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_NOW="$now" \
     /bin/bash "$ROOT_DIR/bin/codex-auth" switch stale >/dev/null 2>&1
   # A snapshot missing its refresh token can never be revived by a refresh.
-  python3 - "$home_dir/accounts/profiles/fresh/auth.json" <<'PY'
+  python3 -I -S - "$home_dir/accounts/profiles/fresh/auth.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 obj = json.load(open(p))
@@ -760,7 +760,7 @@ set -euo pipefail
 printf '%s\n' "$*" >> "$CODEX_STUB_LOG"
 if [[ "${1:-}" == "exec" ]]; then
   printf 'codex noisy stderr\n' >&2
-  python3 - "$CODEX_HOME/auth.json" <<'PY'
+  python3 -I -S - "$CODEX_HOME/auth.json" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -1135,7 +1135,7 @@ test_refresh_tokens_uses_live_auth_chain_for_the_active_account() {
   trap 'kill "${server_pid:-}" 2>/dev/null || true' RETURN
   wait_for_file "$port_file" || fail "mock usage server did not start"
   create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
-  python3 - "$home_dir/accounts/profiles/alpha/auth.json" <<'PY'
+  python3 -I -S - "$home_dir/accounts/profiles/alpha/auth.json" <<'PY'
 import json, sys
 path = sys.argv[1]
 obj = json.load(open(path))
@@ -1167,7 +1167,7 @@ test_refresh_tokens_rejects_success_response_without_tokens() {
   trap 'kill "${server_pid:-}" 2>/dev/null || true' RETURN
   wait_for_file "$port_file" || fail "mock usage server did not start"
   create_profile_fixture "$home_dir" "hollow" "hollow@example.com" "acct_hollow" "token_hollow"
-  python3 - "$home_dir/accounts/profiles/hollow/auth.json" <<'PY'
+  python3 -I -S - "$home_dir/accounts/profiles/hollow/auth.json" <<'PY'
 import json, sys
 path = sys.argv[1]
 obj = json.load(open(path))
@@ -1434,7 +1434,7 @@ test_update_check_accepting_updates_and_skips_the_command() {
 test_python_helpers_ignore_modules_in_the_working_directory() {
   # SP-2628: `python3 -` puts the working directory first on sys.path, so a
   # json.py in a cloned repo would run with access to every saved credential.
-  local home_dir evil_dir marker
+  local home_dir evil_dir marker output
   home_dir=$(mktemp -d)
   evil_dir=$(mktemp -d)
   marker="$evil_dir/pwned"
@@ -1443,12 +1443,15 @@ test_python_helpers_ignore_modules_in_the_working_directory() {
   for module in json base64 datetime; do
     printf 'open(%s, "a").write("%s\\n")\nraise SystemExit("planted %s ran")\n' "'$marker'" "$module" "$module" > "$evil_dir/$module.py"
   done
-  (cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list >/dev/null 2>&1) || true
-  (cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" current >/dev/null 2>&1) || true
+  output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list 2>&1) || fail "list failed next to planted modules: $output"
+  assert_contains "$output" "alpha@example.com"
+  output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" current 2>&1) || fail "current failed next to planted modules: $output"
+  assert_contains "$output" "alpha"
   (cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save beta >/dev/null 2>&1) || true
+  python3 -I -S -c 'import json, sys; assert json.load(open(sys.argv[1]))["accountId"] == "acct_alpha"' "$home_dir/accounts/profiles/beta/meta.json" || fail "save next to planted modules wrote no valid meta.json"
   [[ ! -e "$marker" ]] || fail "a planted module in the working directory ran: $(tr '\n' ' ' < "$marker")"
   # Every embedded helper runs isolated, including paths this test does not reach.
-  ! grep -n 'python3 -[^I]' "$ROOT_DIR/bin/codex-auth" || fail "found a python3 call without -I"
+  ! grep -n 'python3' "$ROOT_DIR/bin/codex-auth" | grep -v 'python3 -I -S -X utf8 - \|require_cmd python3' || fail "found a python3 call without -I -S -X utf8"
 }
 
 test_list_works_with_minimal_path() {
@@ -1481,7 +1484,7 @@ test_list_uses_local_timezone_by_default_and_utc_when_requested() {
   # The script captures a fixed offset from the current moment (CET or CEST),
   # so compute the expected local time dynamically to stay DST-safe.
   local expected_local
-  expected_local=$(TZ=Europe/Prague python3 -c "
+  expected_local=$(TZ=Europe/Prague python3 -I -S -c "
 import datetime as dt
 local_tz = dt.datetime.now().astimezone().tzinfo
 ts = dt.datetime.fromtimestamp(1774656360, tz=dt.timezone.utc)
@@ -1854,7 +1857,7 @@ test_refresh_continues_after_profile_failures_and_summarizes() {
   [[ -f "$home_dir/accounts/profiles/alpha/usage.json" ]] || fail "expected alpha usage.json to be written"
   [[ -f "$home_dir/accounts/profiles/beta/usage.json" ]] || fail "expected beta usage.json to record refresh failure"
   [[ -f "$home_dir/accounts/profiles/gamma/usage.json" ]] || fail "expected gamma usage.json to record refresh failure"
-  python3 - "$home_dir/accounts/profiles/beta/usage.json" <<'PY' || fail "expected beta usage.json to include lastRefreshError"
+  python3 -I -S - "$home_dir/accounts/profiles/beta/usage.json" <<'PY' || fail "expected beta usage.json to include lastRefreshError"
 import json
 import sys
 from pathlib import Path
@@ -1945,7 +1948,7 @@ test_statistics_alias_and_all_period_cap_daily_rows() {
   create_profile_fixture "$home_dir" "demo" "demo@example.com" "acct_demo"
   write_pricing_fixture "$pricing_file"
   for i in $(seq 0 34); do
-    day=$(python3 - <<PY
+    day=$(python3 -I -S - <<PY
 import datetime as dt
 print((dt.date(2026, 4, 12) - dt.timedelta(days=$i)).isoformat())
 PY
@@ -2045,7 +2048,7 @@ test_stats_reuses_session_cache_and_recompute_bypasses_it() {
   write_rollout_fixture "$home_dir" "2026/04/12" "rollout-a" "2026-04-12T08:05:00Z" "gpt-5.4" 1000 200 100 40 1100
   rollout_file="$home_dir/sessions/2026/04/12/rollout-a.jsonl"
   mkdir -p "$home_dir/accounts"
-  python3 - "$rollout_file" "$cache_file" <<'PY'
+  python3 -I -S - "$rollout_file" "$cache_file" <<'PY'
 import json
 import sys
 from pathlib import Path
