@@ -2217,6 +2217,11 @@ test_dot_prefixed_profiles_are_listed_and_dot_names_refused() {
   output=$(NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list 2>&1)
   assert_not_contains "$output" ".meta-only"
   assert_not_contains "$output" ".work backup"
+  # A stale '.' marker must not block switching away from a named login whose tokens rotated.
+  printf '%s\n' '{"tokens":{"access_token":"a3","refresh_token":"r3","account_id":"acct_x"}}' > "$home_dir/auth.json"
+  printf '.\n' > "$home_dir/accounts/current_profile"
+  CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" switch dot >/dev/null 2>&1 || fail "a stale '.' marker should not block switching away from ..x"
+  grep -q '"r3"' "$home_dir/accounts/profiles/..x/auth.json" || fail "the rotated ..x tokens should be saved on switch"
   names=$(CODEX_HOME="$home_dir" /bin/bash -O failglob -c 'source "$1"; _codex_auth_profile_names' _ "$ROOT_DIR/completions/codex-auth.bash" 2>&1 | LC_ALL=C sort | tr '\n' ' ')
   [[ "$names" == "..x .work dot " ]] || fail "completion under failglob should list the profiles, got '$names'"
 }

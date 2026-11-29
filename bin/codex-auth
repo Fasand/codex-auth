@@ -2920,7 +2920,8 @@ refuse_legacy_marker() {
   local marker
   marker=$(cat "$CURRENT_PROFILE_FILE")
   [[ "$marker" == "." || "$marker" == ".." ]] || return 0
-  find_matching_profile >/dev/null && return 0
+  # A named profile that claims the live login (by bytes or identity) saves it.
+  find_live_profile >/dev/null && return 0
   die "Live auth.json belongs to profile '$marker', a name codex-auth no longer accepts. Save it under a new name first: codex-auth save <name>"
 }
 
