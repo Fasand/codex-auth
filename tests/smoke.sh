@@ -824,10 +824,21 @@ SCRIPT
     CODEX_HOME="$home_dir" NO_COLOR=1 CODEX_AUTH_TOKEN_URL="http://127.0.0.1:$(cat "$port_file")/oauth/token" \
     /bin/bash "$ROOT_DIR/bin/codex-auth" refresh-tokens --force alpha 2>&1) || status=$?
   [[ -e "$stub_dir/swapped" ]] || fail "the cp wrapper never ran; the test did not reach the race window"
-  [[ $status -ne 0 ]] || fail "expected refresh-tokens to fail when another account was switched in: $output"
-  assert_contains "$output" "changed to another account during the refresh"
+  [[ $status -eq 0 ]] || fail "expected refresh-tokens to succeed (alpha rotated and saved): $output"
+  assert_contains "$output" "no longer 'alpha'"
   assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "acct_alpha"
   assert_not_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "acct_beta"
+  # The rotated refresh token (the old one is spent) survives in alpha's snapshot.
+  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rotated_rt_alpha"
+}
+
+assert_auth_lock_free() {
+  python3 -I -S - "$1/accounts/auth.lock" <<'PY' || fail "auth.lock is still held"
+import fcntl
+import sys
+with open(sys.argv[1], 'a') as fh:
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
 }
 
 make_rotating_touch_codex() {
@@ -914,7 +925,7 @@ test_touch_terminated_while_codex_runs_stops_it_and_restores() {
   wait "$pid" || status=$?
   (( SECONDS - started < 10 )) || fail "touch waited for codex to finish after TERM"
   [[ $status -ne 0 ]] || fail "expected a terminated touch to exit non-zero"
-  [[ ! -e "$home_dir/accounts/auth.lock" ]] || fail "auth.lock left behind after TERM"
+  assert_auth_lock_free "$home_dir"
   [[ "$(cat "$home_dir/accounts/current_profile")" == "alpha" ]] || fail "expected alpha active again after TERM"
   assert_contains "$(cat "$home_dir/auth.json")" "acct_alpha"
 }
@@ -931,7 +942,7 @@ test_touch_interrupted_restores_the_original_account_and_frees_the_lock() {
 
   output=$(PATH="$stub_dir:$PATH" TOUCH_KILL_PARENT=1 CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch beta 2>&1) || status=$?
   [[ $status -ne 0 ]] || fail "expected an interrupted touch to exit non-zero"
-  [[ ! -e "$home_dir/accounts/auth.lock" ]] || fail "auth.lock left behind after an interrupt"
+  assert_auth_lock_free "$home_dir"
   [[ "$(cat "$home_dir/accounts/current_profile")" == "alpha" ]] || fail "expected alpha active again after an interrupt"
   assert_contains "$(cat "$home_dir/auth.json")" "acct_alpha"
   # What codex rotated for beta before the interrupt is kept.
@@ -977,7 +988,8 @@ SCRIPT
 }
 
 test_auth_lock_serializes_auth_changing_commands() {
-  # SP-2629: switch, save, add, touch and refresh-tokens share one lock.
+  # SP-2629: switch, save, add, touch, refresh-tokens, refresh and reset share
+  # one flock, released by the kernel when its holder exits.
   local home_dir output status=0 holder
   home_dir=$(mktemp -d)
   create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
@@ -985,22 +997,36 @@ test_auth_lock_serializes_auth_changing_commands() {
   cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
   printf 'alpha\n' > "$home_dir/accounts/current_profile"
 
-  # Held by a live process: the switch waits, then gives up without changing anything.
-  sleep 30 &
+  # Held: the switch waits, then gives up without changing anything.
+  python3 -I -S -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").write("held"); time.sleep(30)' \
+    "$home_dir/accounts/auth.lock" "$home_dir/held" &
   holder=$!
-  mkdir -p "$home_dir/accounts/auth.lock"
-  printf '%s\n' "$holder" > "$home_dir/accounts/auth.lock/pid"
+  wait_for_file "$home_dir/held" || fail "lock holder did not start"
   output=$(CODEX_HOME="$home_dir" CODEX_AUTH_LOCK_WAIT=0 NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || status=$?
-  kill "$holder" 2>/dev/null || true
-  wait "$holder" 2>/dev/null || true
   [[ $status -ne 0 ]] || fail "expected switch to fail while another command holds the auth lock"
   assert_contains "$output" "is changing auth"
   assert_contains "$(cat "$home_dir/auth.json")" "acct_alpha"
 
-  # Held by a process that died: reclaimed, the switch runs, the lock is freed.
-  output=$(CODEX_HOME="$home_dir" CODEX_AUTH_LOCK_WAIT=0 NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || fail "expected a dead holder's lock to be reclaimed: $output"
+  # Holder gone (even by SIGKILL): the lock is free at once.
+  kill -KILL "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  output=$(CODEX_HOME="$home_dir" CODEX_AUTH_LOCK_WAIT=0 NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || fail "expected the lock to be free once its holder died: $output"
   assert_contains "$(cat "$home_dir/auth.json")" "acct_beta"
-  [[ ! -e "$home_dir/accounts/auth.lock" ]] || fail "auth.lock left behind after switch"
+  assert_auth_lock_free "$home_dir"
+}
+
+test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker() {
+  # SP-2629 round 2: the outgoing profile is found by identity, not the marker.
+  local home_dir output
+  home_dir=$(mktemp -d)
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
+  cat > "$home_dir/auth.json" <<JSON
+{"tokens":{"access_token":"token_alpha_live","refresh_token":"rt_live","account_id":"acct_alpha"}}
+JSON
+  output=$(CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || fail "switch failed: $output"
+  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_live"
+  assert_contains "$(cat "$home_dir/auth.json")" "acct_beta"
 }
 
 test_cron_add_lists_and_deletes_managed_touch_job() {
@@ -2345,6 +2371,7 @@ main() {
   test_touch_leaves_no_live_auth_when_none_was_there
   test_touch_reports_when_codex_does_not_rotate_tokens
   test_auth_lock_serializes_auth_changing_commands
+  test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read
