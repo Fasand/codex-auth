@@ -1015,6 +1015,25 @@ test_auth_lock_serializes_auth_changing_commands() {
   assert_auth_lock_free "$home_dir"
 }
 
+test_switch_never_saves_older_live_tokens_over_a_newer_snapshot() {
+  # SP-2629 round 3: a refresh that saved the snapshot but could not update
+  # live auth leaves a spent token live; the next switch must keep the snapshot.
+  local home_dir output
+  home_dir=$(mktemp -d)
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
+  cat > "$home_dir/accounts/profiles/alpha/auth.json" <<JSON
+{"last_refresh":"2026-11-29T10:00:00.123456000Z","tokens":{"access_token":"at_new","refresh_token":"rt_new","account_id":"acct_alpha"}}
+JSON
+  cat > "$home_dir/auth.json" <<JSON
+{"last_refresh":"2026-11-28T09:00:00.000Z","tokens":{"access_token":"at_spent","refresh_token":"rt_spent","account_id":"acct_alpha"}}
+JSON
+  printf 'alpha\n' > "$home_dir/accounts/current_profile"
+  output=$(CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || fail "switch failed: $output"
+  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_new"
+  assert_not_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_spent"
+}
+
 test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker() {
   # SP-2629 round 2: the outgoing profile is found by identity, not the marker.
   local home_dir output
@@ -2372,6 +2391,7 @@ main() {
   test_touch_reports_when_codex_does_not_rotate_tokens
   test_auth_lock_serializes_auth_changing_commands
   test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker
+  test_switch_never_saves_older_live_tokens_over_a_newer_snapshot
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read
