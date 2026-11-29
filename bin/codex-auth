@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.13.2"
+APP_VERSION="0.13.3"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -2786,14 +2786,38 @@ sync_live_auth_to_profile_snapshot() {
   auth_path=$(profile_auth_path "$profile_name")
   meta_path=$(profile_meta_path "$profile_name")
   [[ -d "$(profile_dir "$profile_name")" ]] || die "Unknown profile '$profile_name'"
-  # A concurrent Codex session can rewrite the live auth.json with a different
-  # account's tokens mid-operation; never sync those into this snapshot.
-  if [[ -f "$meta_path" ]] && ! live_auth_matches_profile "$AUTH_FILE" "$meta_path"; then
+  # A concurrent Codex session or `codex-auth switch` can rewrite the live
+  # auth.json with a different account's tokens mid-operation. Capture it once
+  # and check the identity on that copy, so what lands in the snapshot is
+  # exactly what was checked (SP-2629).
+  local captured
+  captured=$(mktemp "$auth_path.sync.XXXXXX")
+  if ! cp "$AUTH_FILE" "$captured" 2>/dev/null; then
+    rm -f "$captured"
+    note "live auth.json disappeared — skipped snapshot sync for '$profile_name'"
+    return 1
+  fi
+  if [[ -f "$meta_path" ]] && ! live_auth_matches_profile "$captured" "$meta_path"; then
+    rm -f "$captured"
     note "live auth.json does not belong to '$profile_name' — skipped snapshot sync"
     return 1
   fi
-  cp "$AUTH_FILE" "$auth_path"
+  chmod 600 "$captured"
+  mv -f "$captured" "$auth_path"
   write_meta_file "$profile_name" "$auth_path" "$meta_path"
+}
+
+# The profile the live auth.json belongs to: a byte-identical snapshot, or the
+# marker's profile when Codex rotated the live tokens since the snapshot was
+# written (same account, newer chain).
+find_live_profile() {
+  find_matching_profile && return 0
+  [[ -f "$AUTH_FILE" && -f "$CURRENT_PROFILE_FILE" ]] || return 1
+  local marker_name
+  marker_name=$(cat "$CURRENT_PROFILE_FILE")
+  [[ -n "$marker_name" && -d "$(profile_dir "$marker_name")" ]] || return 1
+  live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$marker_name")" || return 1
+  printf '%s\n' "$marker_name"
 }
 
 # Perform the same OAuth refresh grant the Codex CLI performs when its access
@@ -2957,9 +2981,11 @@ refresh_tokens_for_profile() {
   error_file=$(mktemp)
   if [[ $target_is_live -eq 1 ]]; then
     result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" 2>"$error_file") || status=$?
-    if [[ $status -eq 0 ]]; then
-      cp "$AUTH_FILE" "$auth_path"
-      write_meta_file "$profile_name" "$auth_path" "$meta_path"
+    # A switch between the refresh and this sync puts another account live;
+    # the sync then refuses instead of saving it as this profile (SP-2629).
+    if [[ $status -eq 0 ]] && ! sync_live_auth_to_profile_snapshot "$profile_name" 2>/dev/null; then
+      status=1
+      printf '%s\n' "Live auth.json changed to another account during the refresh (concurrent switch?); '$profile_name' snapshot left as it was. Run: codex-auth refresh-tokens $profile_name" > "$error_file"
     fi
   else
     result=$(refresh_tokens_python "$auth_path" "$mode" "$profile_name" 2>"$error_file") || status=$?
@@ -3152,24 +3178,30 @@ touch_command() {
   done
   require_cmd "$CODEX_AUTH_CODEX_BIN"
 
-  local touch_lock_dir="$ACCOUNTS_DIR/touch.lock"
-  if ! mkdir "$touch_lock_dir" 2>/dev/null; then
-    die "Another codex-auth touch operation is already running (lock: $touch_lock_dir)"
+  TOUCH_LOCK_DIR="$ACCOUNTS_DIR/touch.lock"
+  if ! mkdir "$TOUCH_LOCK_DIR" 2>/dev/null; then
+    die "Another codex-auth touch operation is already running (lock: $TOUCH_LOCK_DIR)"
   fi
 
-  local original_name=""
-  original_name=$(find_matching_profile || true)
-  local original_auth_backup original_marker_backup had_auth=0 had_marker=0
-  original_auth_backup=$(mktemp)
-  original_marker_backup=$(mktemp)
+  # By identity, not bytes: live tokens rotated since the snapshot still
+  # belong to that profile, and restoring the pre-touch bytes would put a
+  # superseded refresh token back live (SP-2630).
+  TOUCH_ORIGINAL_NAME=$(find_live_profile || true)
+  TOUCH_HAD_AUTH=0
+  TOUCH_HAD_MARKER=0
+  TOUCH_AUTH_BACKUP=$(mktemp)
+  TOUCH_MARKER_BACKUP=$(mktemp)
   if [[ -f "$AUTH_FILE" ]]; then
-    cp "$AUTH_FILE" "$original_auth_backup"
-    had_auth=1
+    cp "$AUTH_FILE" "$TOUCH_AUTH_BACKUP"
+    TOUCH_HAD_AUTH=1
   fi
   if [[ -f "$CURRENT_PROFILE_FILE" ]]; then
-    cp "$CURRENT_PROFILE_FILE" "$original_marker_backup"
-    had_marker=1
+    cp "$CURRENT_PROFILE_FILE" "$TOUCH_MARKER_BACKUP"
+    TOUCH_HAD_MARKER=1
   fi
+  # An interrupt must still restore the original account and free the lock.
+  trap 'touch_restore' EXIT
+  trap 'exit 130' INT TERM
 
   local failure_count=0
   for name in "${targets[@]}"; do
@@ -3181,26 +3213,46 @@ touch_command() {
     fi
   done
 
-  if [[ -n "$original_name" && -d "$(profile_dir "$original_name")" ]]; then
-    switch_profile "$original_name" >/dev/null 2>&1
-    note "Restored profile '$original_name'"
-  else
-    if [[ $had_auth -eq 1 ]]; then
-      mkdir -p "$CODEX_HOME"
-      cp "$original_auth_backup" "$AUTH_FILE"
+  touch_restore
+  trap - EXIT INT TERM
+
+  (( failure_count == 0 ))
+}
+
+touch_restore() {
+  [[ -n "${TOUCH_LOCK_DIR:-}" ]] || return 0
+  if [[ -n "$TOUCH_ORIGINAL_NAME" && -d "$(profile_dir "$TOUCH_ORIGINAL_NAME")" ]]; then
+    # switch saves the live (touched) chain back to its own profile first.
+    # A subshell: a die in switch must not skip the lock cleanup below.
+    if (switch_profile "$TOUCH_ORIGINAL_NAME" >/dev/null 2>&1); then
+      note "Restored profile '$TOUCH_ORIGINAL_NAME'"
+    else
+      note "Could not switch back to '$TOUCH_ORIGINAL_NAME'; run: codex-auth switch $TOUCH_ORIGINAL_NAME"
     fi
-    if [[ $had_marker -eq 1 ]]; then
+  else
+    # Keep whatever the touched account rotated before putting things back.
+    local live_name=""
+    [[ -f "$CURRENT_PROFILE_FILE" ]] && live_name=$(cat "$CURRENT_PROFILE_FILE")
+    if [[ -f "$AUTH_FILE" && -n "$live_name" && -d "$(profile_dir "$live_name")" ]]; then
+      sync_live_auth_to_profile_snapshot "$live_name" >/dev/null 2>&1 || true
+    fi
+    if [[ $TOUCH_HAD_AUTH -eq 1 ]]; then
+      mkdir -p "$CODEX_HOME"
+      cp "$TOUCH_AUTH_BACKUP" "$AUTH_FILE"
+    else
+      rm -f "$AUTH_FILE"
+    fi
+    if [[ $TOUCH_HAD_MARKER -eq 1 ]]; then
       mkdir -p "$ACCOUNTS_DIR"
-      cp "$original_marker_backup" "$CURRENT_PROFILE_FILE"
+      cp "$TOUCH_MARKER_BACKUP" "$CURRENT_PROFILE_FILE"
     else
       rm -f "$CURRENT_PROFILE_FILE"
     fi
     note "Restored original Codex auth state"
   fi
-  rm -f "$original_auth_backup" "$original_marker_backup"
-  rm -rf "$touch_lock_dir"
-
-  (( failure_count == 0 ))
+  rm -f "$TOUCH_AUTH_BACKUP" "$TOUCH_MARKER_BACKUP"
+  rm -rf "$TOUCH_LOCK_DIR"
+  TOUCH_LOCK_DIR=""
 }
 
 resolve_current_executable_path() {
