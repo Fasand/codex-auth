@@ -1446,10 +1446,22 @@ test_python_helpers_ignore_modules_in_the_working_directory() {
   output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list 2>&1) || fail "list failed next to planted modules: $output"
   assert_contains "$output" "alpha@example.com"
   output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" current 2>&1) || fail "current failed next to planted modules: $output"
-  assert_contains "$output" "alpha"
-  (cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save beta >/dev/null 2>&1) || true
+  assert_contains "$output" "* alpha | alpha@example.com"
+  output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save beta 2>&1) || fail "save failed next to planted modules: $output"
   python3 -I -S -c 'import json, sys; assert json.load(open(sys.argv[1]))["accountId"] == "acct_alpha"' "$home_dir/accounts/profiles/beta/meta.json" || fail "save next to planted modules wrote no valid meta.json"
   [[ ! -e "$marker" ]] || fail "a planted module in the working directory ran: $(tr '\n' ' ' < "$marker")"
+  # -S: a .pth startup hook in the interpreter's own site-packages (here a
+  # venv put first on PATH) must not run either.
+  local venv_dir site_dir
+  venv_dir=$(mktemp -d)
+  if python3 -I -S -m venv --without-pip "$venv_dir/venv" >/dev/null 2>&1; then
+    site_dir=$("$venv_dir/venv/bin/python3" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+    printf 'import sys; open(%s, "a").write("pth hook\\n")\n' "'$marker'" > "$site_dir/zz_codex_auth_probe.pth"
+    output=$(PATH="$venv_dir/venv/bin:$PATH" NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list 2>&1) || fail "list failed under a venv python: $output"
+    [[ ! -e "$marker" ]] || fail "a .pth hook in site-packages ran: $(tr '\n' ' ' < "$marker")"
+  else
+    echo "note: python3 -m venv unavailable; skipped the site-packages check" >&2
+  fi
   # Every embedded helper runs isolated, including paths this test does not reach.
   ! grep -n 'python3' "$ROOT_DIR/bin/codex-auth" | grep -v 'python3 -I -S -X utf8 - \|require_cmd python3' || fail "found a python3 call without -I -S -X utf8"
 }

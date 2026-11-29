@@ -206,6 +206,7 @@ Run `codex-auth help` for the full command reference.
 
 ### Timezone display
 
+- The embedded Python helpers run isolated (`python3 -I -S`), so a startup hook that adds trusted certificates (for example `pip-system-certs` behind a corporate proxy) does not apply. Point `SSL_CERT_FILE` at a PEM bundle that includes your proxy's CA instead.
 - `list`, `current`, `refresh-usage`, and `refresh` display reset/check timestamps in your local timezone by default.
 - Pass `--utc` to any of those commands if you want the older UTC-style output.
 - If a local timezone cannot be determined, the CLI falls back to UTC.
