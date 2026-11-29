@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.13.1"
+EXPECTED_VERSION="0.13.2"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -561,7 +561,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-11-26"
+  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-11-29"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -1431,6 +1431,26 @@ test_update_check_accepting_updates_and_skips_the_command() {
   [[ "$("$prefix/bin/codex-auth" --version)" == "9.9.9" ]] || fail "expected updated binary to report 9.9.9, got: $("$prefix/bin/codex-auth" --version)"
 }
 
+test_python_helpers_ignore_modules_in_the_working_directory() {
+  # SP-2628: `python3 -` puts the working directory first on sys.path, so a
+  # json.py in a cloned repo would run with access to every saved credential.
+  local home_dir evil_dir marker
+  home_dir=$(mktemp -d)
+  evil_dir=$(mktemp -d)
+  marker="$evil_dir/pwned"
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
+  for module in json base64 datetime; do
+    printf 'open(%s, "a").write("%s\\n")\nraise SystemExit("planted %s ran")\n' "'$marker'" "$module" "$module" > "$evil_dir/$module.py"
+  done
+  (cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list >/dev/null 2>&1) || true
+  (cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" current >/dev/null 2>&1) || true
+  (cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save beta >/dev/null 2>&1) || true
+  [[ ! -e "$marker" ]] || fail "a planted module in the working directory ran: $(tr '\n' ' ' < "$marker")"
+  # Every embedded helper runs isolated, including paths this test does not reach.
+  ! grep -n 'python3 -[^I]' "$ROOT_DIR/bin/codex-auth" || fail "found a python3 call without -I"
+}
+
 test_list_works_with_minimal_path() {
   local home_dir stub_dir output
   home_dir=$(mktemp -d)
@@ -2112,6 +2132,7 @@ main() {
   test_update_check_failures_never_block_the_command
   test_update_check_skipped_when_not_interactive
   test_update_check_accepting_updates_and_skips_the_command
+  test_python_helpers_ignore_modules_in_the_working_directory
   test_list_works_with_minimal_path
   test_list_uses_local_timezone_by_default_and_utc_when_requested
   test_list_groups_profiles_with_refresh_errors_at_the_end
