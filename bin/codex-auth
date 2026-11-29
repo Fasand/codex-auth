@@ -372,8 +372,8 @@ if not isinstance(tokens, dict):
 
 live_account = tokens.get('account_id') or ''
 meta_account = meta.get('accountId') or ''
-if live_account and meta_account:
-    raise SystemExit(0 if live_account == meta_account else 1)
+if live_account and meta_account and live_account != meta_account:
+    raise SystemExit(1)
 
 
 def jwt_claims(token):
@@ -392,9 +392,11 @@ def jwt_claims(token):
 
 live_email = jwt_claims(tokens.get('id_token')).get('email') or jwt_claims(tokens.get('access_token')).get('email') or ''
 meta_email = meta.get('email') or ''
+# account_id names the workspace, not the user: two logins in one Team
+# workspace share it, so the email decides whenever both sides carry one.
 if live_email and meta_email:
-    raise SystemExit(0 if live_email == meta_email else 1)
-raise SystemExit(1)
+    raise SystemExit(0 if live_email.lower() == meta_email.lower() else 1)
+raise SystemExit(0 if live_account and meta_account else 1)
 PY
 }
 
@@ -2858,8 +2860,10 @@ sync_live_auth_to_profile_snapshot() {
   # Never replace a newer chain with an older one: a refresh that saved the
   # snapshot but failed to update live auth leaves a spent token live.
   if [[ -f "$auth_path" ]] && auth_is_older "$captured" "$auth_path"; then
-    rm -f "$captured"
-    note "live auth.json is older than '$profile_name' snapshot — kept the snapshot"
+    # Kept, not dropped: a clock that moved backwards can make a newer chain
+    # look older.
+    mv -f "$captured" "$auth_path.live-older"
+    note "live auth.json is older than '$profile_name' snapshot — kept the snapshot; the live copy is at $auth_path.live-older"
     return 1
   fi
   if ! { chmod 600 "$captured" && mv -f "$captured" "$auth_path"; }; then
@@ -3248,6 +3252,9 @@ touch_one_profile() {
   [[ -d "$(profile_dir "$profile_name")" ]] || die "Unknown profile '$profile_name'"
   local tmp_dir codex_output before_auth status=0
   note "Touching $profile_name"
+  # The sync after codex needs an identity to check against.
+  [[ -f "$(profile_meta_path "$profile_name")" ]] \
+    || write_meta_file "$profile_name" "$(profile_auth_path "$profile_name")" "$(profile_meta_path "$profile_name")"
   before_auth=$(mktemp)
   cp "$(profile_auth_path "$profile_name")" "$before_auth"
   # Called under `if`, so errexit is off here: check the switch by its result.

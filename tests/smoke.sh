@@ -1015,6 +1015,22 @@ test_auth_lock_serializes_auth_changing_commands() {
   assert_auth_lock_free "$home_dir"
 }
 
+test_switch_tells_apart_two_logins_in_one_workspace() {
+  # SP-2629 round 4: account_id names the workspace, so two users of one Team
+  # workspace share it; the email decides which profile live auth belongs to.
+  local home_dir output
+  home_dir=$(mktemp -d)
+  create_profile_fixture_with_jwts "$home_dir" "anna" "anna@team.example" "acct_team" 1790000000 1790000000
+  create_profile_fixture_with_jwts "$home_dir" "bob" "bob@team.example" "acct_team" 1790000000 1790000000
+  create_profile_fixture "$home_dir" "other" "other@example.com" "acct_other" "token_other"
+  # Bob is live with a rotated chain; the marker is gone.
+  sed 's/refresh_bob/refresh_bob_live/' "$home_dir/accounts/profiles/bob/auth.json" > "$home_dir/auth.json"
+  output=$(CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch other 2>&1) || fail "switch failed: $output"
+  assert_contains "$(cat "$home_dir/accounts/profiles/bob/auth.json")" "refresh_bob_live"
+  assert_contains "$(cat "$home_dir/accounts/profiles/anna/auth.json")" "refresh_anna"
+  assert_not_contains "$(cat "$home_dir/accounts/profiles/anna/auth.json")" "refresh_bob"
+}
+
 test_switch_never_saves_older_live_tokens_over_a_newer_snapshot() {
   # SP-2629 round 3: a refresh that saved the snapshot but could not update
   # live auth leaves a spent token live; the next switch must keep the snapshot.
@@ -1032,6 +1048,8 @@ JSON
   output=$(CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || fail "switch failed: $output"
   assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_new"
   assert_not_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_spent"
+  # The skipped live copy is parked, not dropped (a clock may have moved back).
+  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json.live-older")" "rt_spent"
 }
 
 test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker() {
@@ -2392,6 +2410,7 @@ main() {
   test_auth_lock_serializes_auth_changing_commands
   test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker
   test_switch_never_saves_older_live_tokens_over_a_newer_snapshot
+  test_switch_tells_apart_two_logins_in_one_workspace
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read
