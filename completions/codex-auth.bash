@@ -3,7 +3,7 @@ _codex_auth_profile_names() {
   local profiles_dir="$codex_home/accounts/profiles"
   local d
   [[ -d "$profiles_dir" ]] || return 0
-  for d in "$profiles_dir"/*; do
+  for d in "$profiles_dir"/* "$profiles_dir"/.[!.]* "$profiles_dir"/..?*; do
     [[ -d "$d" ]] || continue
     basename "$d"
   done

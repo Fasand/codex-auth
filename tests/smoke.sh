@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.13.3"
+EXPECTED_VERSION="0.13.4"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -2186,6 +2186,41 @@ test_stats_reports_overview_daily_and_model_breakdown() {
   assert_contains "$output" "Reasoning output is shown separately for visibility"
 }
 
+test_dot_prefixed_profiles_are_listed_and_dot_names_refused() {
+  local home_dir output names status=0
+  home_dir=$(mktemp -d)
+  create_profile_fixture "$home_dir" ".work" "work@example.com" "acct_work"
+  create_profile_fixture "$home_dir" "..x" "x@example.com" "acct_x"
+  output=$(NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list 2>&1)
+  assert_contains "$output" ".work"
+  assert_contains "$output" "..x"
+  names=$(CODEX_HOME="$home_dir" /bin/bash -c 'source "$1"; _codex_auth_profile_names' _ "$ROOT_DIR/completions/codex-auth.bash" | LC_ALL=C sort | tr '\n' ' ')
+  [[ "$names" == "..x .work " ]] || fail "completion should offer dotted profiles, got '$names'"
+  for name in . ..; do
+    status=0
+    output=$(CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" remove "$name" 2>&1) || status=$?
+    [[ $status -ne 0 ]] || fail "remove '$name' should be refused"
+    assert_contains "$output" "Invalid profile name"
+  done
+  [[ -d "$home_dir/accounts/profiles/.work" ]] || fail "remove .. must not touch the profiles"
+}
+
+test_stats_assigns_each_day_with_that_dates_own_utc_offset() {
+  local home_dir pricing_file output
+  home_dir=$(mktemp -d)
+  pricing_file=$(mktemp)
+  create_profile_fixture "$home_dir" "demo" "demo@example.com" "acct_demo"
+  # Prague is +01:00 on 20 Mar and +02:00 on 11 Apr; a fixed offset gets one of them wrong in any season.
+  write_rollout_fixture "$home_dir" "2026/03/20" "rollout-winter" "2026-03-20T22:30:00Z" "gpt-5.4" 1000 200 100 40 1100
+  write_rollout_fixture "$home_dir" "2026/04/11" "rollout-summer" "2026-04-11T22:30:00Z" "gpt-5.4" 1000 200 100 40 1100
+  write_pricing_fixture "$pricing_file"
+  output=$(TZ=Europe/Prague NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_PRICING_URL="file://$pricing_file" CODEX_AUTH_NOW="2026-04-12T12:00:00Z" /bin/bash "$ROOT_DIR/bin/codex-auth" stats)
+  assert_contains "$output" "2026-03-20         1"
+  assert_contains "$output" "2026-04-12         1"
+  assert_not_contains "$output" "2026-03-21"
+  assert_not_contains "$output" "2026-04-11"
+}
+
 test_statistics_alias_and_all_period_cap_daily_rows() {
   local home_dir pricing_file output count i day rel_dir timestamp
   home_dir=$(mktemp -d)
@@ -2435,6 +2470,8 @@ main() {
   test_refresh_with_stats_flag_includes_session_footer
   test_stats_reports_overview_daily_and_model_breakdown
   test_statistics_alias_and_all_period_cap_daily_rows
+  test_stats_assigns_each_day_with_that_dates_own_utc_offset
+  test_dot_prefixed_profiles_are_listed_and_dot_names_refused
   test_stats_uses_standard_pricing_tier_and_explains_cost_methodology
   test_stats_uses_exact_pricing_for_models_found_later_on_the_pricing_page
   test_default_pricing_cache_ttl_keeps_week_old_prices_fresh

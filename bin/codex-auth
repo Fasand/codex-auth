@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.13.3"
+APP_VERSION="0.13.4"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -223,6 +223,7 @@ validate_profile_name() {
   local name=${1:-}
   [[ -n "$name" ]] || die "Profile name is required"
   [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid profile name '$name' (allowed: letters, numbers, dot, underscore, hyphen)"
+  [[ "$name" != "." && "$name" != ".." ]] || die "Invalid profile name '$name'"
 }
 
 profile_dir() {
@@ -244,7 +245,8 @@ profile_usage_path() {
 list_profile_names() {
   ensure_dirs
   local dir
-  for dir in "$PROFILES_DIR"/*; do
+  # Names may start with a dot (.work); these globs match them but never . or ..
+  for dir in "$PROFILES_DIR"/* "$PROFILES_DIR"/.[!.]* "$PROFILES_DIR"/..?*; do
     [[ -d "$dir" ]] || continue
     basename "$dir"
   done | sort
@@ -762,7 +764,7 @@ derived = usage.get('derived') or {}
 session = usage.get('session') or {}
 last_error = usage.get('lastRefreshError') or {}
 is_active = profile_name == active_name
-local_tz = dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
 
 def first_value(*values):
@@ -1419,7 +1421,7 @@ def parse_dt(value):
 
 now_override = os.environ.get('CODEX_AUTH_NOW')
 now_utc = parse_dt(now_override) if now_override else dt.datetime.now(dt.timezone.utc)
-local_tz = dt.timezone.utc if use_utc == '1' else (dt.datetime.now().astimezone().tzinfo or dt.timezone.utc)
+local_tz = dt.timezone.utc if use_utc == '1' else None  # None: each instant gets its own local offset (DST)
 now_local = now_utc.astimezone(local_tz)
 
 
@@ -2115,7 +2117,7 @@ import sys
 
 meta = json.load(open(sys.argv[1]))
 use_utc = sys.argv[2] == '1'
-local_tz = dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
 
 def format_datetime(value):
@@ -2634,7 +2636,7 @@ profile_name, auth_path, use_utc, active_name = sys.argv[1:5]
 use_utc = use_utc == '1'
 obj = json.loads(Path(auth_path).read_text())
 tokens = obj.get('tokens') or {}
-local_tz = dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
 def claims(token):
     if not isinstance(token, str) or '.' not in token:
