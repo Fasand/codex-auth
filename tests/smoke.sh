@@ -838,7 +838,6 @@ make_rotating_touch_codex() {
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "exec" ]]; then
-  [[ -z "${TOUCH_KILL_PARENT:-}" ]] || kill -TERM "$PPID"
   python3 -I -S - "$CODEX_HOME/auth.json" <<'PY'
 import json
 import sys
@@ -850,6 +849,15 @@ tokens["refresh_token"] = "rt_touched_" + tokens.get("account_id", "unknown")
 tokens["access_token"] = "at_touched_" + tokens.get("account_id", "unknown")
 path.write_text(json.dumps(obj), encoding="utf-8")
 PY
+  # Interrupts come after the rotation, so the test can check it survives.
+  if [[ -n "${TOUCH_KILL_PARENT:-}" ]]; then
+    kill -TERM "$PPID"
+    exec sleep 30
+  fi
+  if [[ -n "${TOUCH_HANG_FLAG:-}" ]]; then
+    echo started > "$TOUCH_HANG_FLAG"
+    exec sleep 30
+  fi
   printf 'hi\n'
 fi
 SCRIPT
@@ -874,10 +882,45 @@ JSON
   assert_contains "$output" "Restored profile 'alpha'"
   assert_contains "$(cat "$home_dir/auth.json")" "rt_touched_acct_alpha"
   assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_touched_acct_alpha"
+
+  # Same with no marker: the live account is found by identity alone.
+  cat > "$home_dir/auth.json" <<JSON
+{"tokens":{"access_token":"token_alpha_live2","refresh_token":"rt_live2","account_id":"acct_alpha"}}
+JSON
+  rm -f "$home_dir/accounts/current_profile"
+  output=$(PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch alpha 2>&1) || fail "touch without a marker failed: $output"
+  assert_contains "$output" "Restored profile 'alpha'"
+  assert_not_contains "$(cat "$home_dir/auth.json")" "rt_live2"
+  assert_contains "$(cat "$home_dir/auth.json")" "rt_touched_acct_alpha"
+}
+
+test_touch_terminated_while_codex_runs_stops_it_and_restores() {
+  # SP-2631: TERM to touch while codex exec is still running must not wait
+  # for codex to finish, and must leave alpha live and no lock.
+  local home_dir stub_dir flag pid status=0 started
+  home_dir=$(mktemp -d)
+  stub_dir=$(make_rotating_touch_codex)
+  flag="$stub_dir/started"
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
+  cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
+  printf 'alpha\n' > "$home_dir/accounts/current_profile"
+
+  PATH="$stub_dir:$PATH" TOUCH_HANG_FLAG="$flag" CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch beta >/dev/null 2>&1 &
+  pid=$!
+  wait_for_file "$flag" || fail "codex stub never started"
+  started=$SECONDS
+  kill -TERM "$pid"
+  wait "$pid" || status=$?
+  (( SECONDS - started < 10 )) || fail "touch waited for codex to finish after TERM"
+  [[ $status -ne 0 ]] || fail "expected a terminated touch to exit non-zero"
+  [[ ! -e "$home_dir/accounts/auth.lock" ]] || fail "auth.lock left behind after TERM"
+  [[ "$(cat "$home_dir/accounts/current_profile")" == "alpha" ]] || fail "expected alpha active again after TERM"
+  assert_contains "$(cat "$home_dir/auth.json")" "acct_alpha"
 }
 
 test_touch_interrupted_restores_the_original_account_and_frees_the_lock() {
-  # SP-2631: SIGTERM mid-touch used to leave beta live and touch.lock behind.
+  # SP-2631: SIGTERM mid-touch used to leave beta live and the lock behind.
   local home_dir stub_dir output status=0
   home_dir=$(mktemp -d)
   stub_dir=$(make_rotating_touch_codex)
@@ -888,7 +931,7 @@ test_touch_interrupted_restores_the_original_account_and_frees_the_lock() {
 
   output=$(PATH="$stub_dir:$PATH" TOUCH_KILL_PARENT=1 CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch beta 2>&1) || status=$?
   [[ $status -ne 0 ]] || fail "expected an interrupted touch to exit non-zero"
-  [[ ! -e "$home_dir/accounts/touch.lock" ]] || fail "touch.lock left behind after an interrupt"
+  [[ ! -e "$home_dir/accounts/auth.lock" ]] || fail "auth.lock left behind after an interrupt"
   [[ "$(cat "$home_dir/accounts/current_profile")" == "alpha" ]] || fail "expected alpha active again after an interrupt"
   assert_contains "$(cat "$home_dir/auth.json")" "acct_alpha"
   # What codex rotated for beta before the interrupt is kept.
@@ -933,17 +976,31 @@ SCRIPT
   assert_contains "$output" "Codex did not rotate tokens during this run"
 }
 
-test_touch_refuses_to_run_when_touch_lock_exists() {
-  local home_dir stub_dir output status=0
+test_auth_lock_serializes_auth_changing_commands() {
+  # SP-2629: switch, save, add, touch and refresh-tokens share one lock.
+  local home_dir output status=0 holder
   home_dir=$(mktemp -d)
-  stub_dir=$(make_stub_codex_dir)
   create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
-  mkdir -p "$home_dir/accounts/touch.lock"
+  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
+  cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
+  printf 'alpha\n' > "$home_dir/accounts/current_profile"
 
-  output=$(PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch alpha 2>&1) || status=$?
+  # Held by a live process: the switch waits, then gives up without changing anything.
+  sleep 30 &
+  holder=$!
+  mkdir -p "$home_dir/accounts/auth.lock"
+  printf '%s\n' "$holder" > "$home_dir/accounts/auth.lock/pid"
+  output=$(CODEX_HOME="$home_dir" CODEX_AUTH_LOCK_WAIT=0 NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || status=$?
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [[ $status -ne 0 ]] || fail "expected switch to fail while another command holds the auth lock"
+  assert_contains "$output" "is changing auth"
+  assert_contains "$(cat "$home_dir/auth.json")" "acct_alpha"
 
-  [[ $status -ne 0 ]] || fail "expected touch to fail when another touch lock exists"
-  assert_contains "$output" "Another codex-auth touch operation is already running"
+  # Held by a process that died: reclaimed, the switch runs, the lock is freed.
+  output=$(CODEX_HOME="$home_dir" CODEX_AUTH_LOCK_WAIT=0 NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" switch beta 2>&1) || fail "expected a dead holder's lock to be reclaimed: $output"
+  assert_contains "$(cat "$home_dir/auth.json")" "acct_beta"
+  [[ ! -e "$home_dir/accounts/auth.lock" ]] || fail "auth.lock left behind after switch"
 }
 
 test_cron_add_lists_and_deletes_managed_touch_job() {
@@ -2284,9 +2341,10 @@ main() {
   test_refresh_tokens_does_not_save_another_account_switched_in_mid_refresh
   test_touch_keeps_the_rotated_chain_when_live_tokens_moved_since_the_snapshot
   test_touch_interrupted_restores_the_original_account_and_frees_the_lock
+  test_touch_terminated_while_codex_runs_stops_it_and_restores
   test_touch_leaves_no_live_auth_when_none_was_there
   test_touch_reports_when_codex_does_not_rotate_tokens
-  test_touch_refuses_to_run_when_touch_lock_exists
+  test_auth_lock_serializes_auth_changing_commands
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read
