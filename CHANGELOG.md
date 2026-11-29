@@ -2,6 +2,12 @@
 
 Newest releases go at the top.
 
+## 0.13.3 - 2026-11-29
+
+- `refresh-tokens` on the active account no longer saves another account's credentials into its snapshot when a `switch` lands mid-refresh; it fails and says so instead. Live auth is now copied once and checked on that copy before it replaces any snapshot.
+- `touch` recognises the active account by identity when Codex has rotated its tokens since the snapshot, so it no longer puts the superseded pre-touch tokens back live.
+- An interrupted `touch` (Ctrl-C, SIGTERM) switches back to the original account and removes `touch.lock`; a `touch` started while logged out leaves you logged out.
+
 ## 0.13.2 - 2026-11-29
 
 - Security: every embedded Python helper now runs with `python3 -I -S -X utf8`, so a `json.py`, `base64.py` or similar file in the directory you run `codex-auth` from can no longer execute with access to your saved credentials. `PYTHON*` environment variables, `site` and `.pth` startup hooks are ignored too, and output is always UTF-8.

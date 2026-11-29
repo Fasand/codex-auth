@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.13.2"
+EXPECTED_VERSION="0.13.3"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -793,6 +793,119 @@ SCRIPT
   [[ "$(cat "$home_dir/accounts/current_profile")" == "alpha" ]] || fail "expected touch to restore current profile marker"
   assert_contains "$(cat "$home_dir/auth.json")" "token_alpha"
   assert_contains "$(cat "$home_dir/accounts/profiles/beta/auth.json")" "refreshed_acct_beta"
+}
+
+test_refresh_tokens_does_not_save_another_account_switched_in_mid_refresh() {
+  # SP-2629: a `switch beta` between the refresh and the sync back must not
+  # land beta's credentials in alpha's snapshot. A cp wrapper swaps beta in
+  # right before codex-auth copies the live file, which is that window.
+  local home_dir port_file server_pid output stub_dir status=0
+  home_dir=$(mktemp -d)
+  stub_dir=$(mktemp -d)
+  port_file=$(mktemp -u)
+  server_pid=$(start_mock_usage_server "$port_file")
+  trap 'kill "${server_pid:-}" 2>/dev/null || true' RETURN
+  wait_for_file "$port_file" || fail "mock usage server did not start"
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
+  cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
+  printf 'alpha\n' > "$home_dir/accounts/current_profile"
+  cat > "$stub_dir/cp" <<'SCRIPT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "$CODEX_HOME/auth.json" && ! -e "$SWAP_DONE" ]]; then
+  : > "$SWAP_DONE"
+  /bin/cp "$SWAP_FROM" "$CODEX_HOME/auth.json"
+fi
+exec /bin/cp "$@"
+SCRIPT
+  chmod +x "$stub_dir/cp"
+
+  output=$(PATH="$stub_dir:$PATH" SWAP_FROM="$home_dir/accounts/profiles/beta/auth.json" SWAP_DONE="$stub_dir/swapped" \
+    CODEX_HOME="$home_dir" NO_COLOR=1 CODEX_AUTH_TOKEN_URL="http://127.0.0.1:$(cat "$port_file")/oauth/token" \
+    /bin/bash "$ROOT_DIR/bin/codex-auth" refresh-tokens --force alpha 2>&1) || status=$?
+  [[ -e "$stub_dir/swapped" ]] || fail "the cp wrapper never ran; the test did not reach the race window"
+  [[ $status -ne 0 ]] || fail "expected refresh-tokens to fail when another account was switched in: $output"
+  assert_contains "$output" "changed to another account during the refresh"
+  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "acct_alpha"
+  assert_not_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "acct_beta"
+}
+
+make_rotating_touch_codex() {
+  # codex exec stub: rotates the live refresh token to rt_touched_<account>.
+  local dir
+  dir=$(mktemp -d)
+  cat > "$dir/codex" <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "exec" ]]; then
+  [[ -z "${TOUCH_KILL_PARENT:-}" ]] || kill -TERM "$PPID"
+  python3 -I -S - "$CODEX_HOME/auth.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+obj = json.loads(path.read_text())
+tokens = obj.setdefault("tokens", {})
+tokens["refresh_token"] = "rt_touched_" + tokens.get("account_id", "unknown")
+tokens["access_token"] = "at_touched_" + tokens.get("account_id", "unknown")
+path.write_text(json.dumps(obj), encoding="utf-8")
+PY
+  printf 'hi\n'
+fi
+SCRIPT
+  chmod +x "$dir/codex"
+  printf '%s\n' "$dir"
+}
+
+test_touch_keeps_the_rotated_chain_when_live_tokens_moved_since_the_snapshot() {
+  # SP-2630: live alpha tokens newer than alpha's snapshot match no profile
+  # byte for byte; touch must still treat them as alpha and leave the chain it
+  # just rotated live, not the superseded pre-touch tokens.
+  local home_dir stub_dir output
+  home_dir=$(mktemp -d)
+  stub_dir=$(make_rotating_touch_codex)
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  cat > "$home_dir/auth.json" <<JSON
+{"tokens":{"access_token":"token_alpha_live","refresh_token":"rt_live","account_id":"acct_alpha"}}
+JSON
+  printf 'alpha\n' > "$home_dir/accounts/current_profile"
+
+  output=$(PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch alpha 2>&1) || fail "touch failed: $output"
+  assert_contains "$output" "Restored profile 'alpha'"
+  assert_contains "$(cat "$home_dir/auth.json")" "rt_touched_acct_alpha"
+  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_touched_acct_alpha"
+}
+
+test_touch_interrupted_restores_the_original_account_and_frees_the_lock() {
+  # SP-2631: SIGTERM mid-touch used to leave beta live and touch.lock behind.
+  local home_dir stub_dir output status=0
+  home_dir=$(mktemp -d)
+  stub_dir=$(make_rotating_touch_codex)
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
+  cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
+  printf 'alpha\n' > "$home_dir/accounts/current_profile"
+
+  output=$(PATH="$stub_dir:$PATH" TOUCH_KILL_PARENT=1 CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch beta 2>&1) || status=$?
+  [[ $status -ne 0 ]] || fail "expected an interrupted touch to exit non-zero"
+  [[ ! -e "$home_dir/accounts/touch.lock" ]] || fail "touch.lock left behind after an interrupt"
+  [[ "$(cat "$home_dir/accounts/current_profile")" == "alpha" ]] || fail "expected alpha active again after an interrupt"
+  assert_contains "$(cat "$home_dir/auth.json")" "acct_alpha"
+  # What codex rotated for beta before the interrupt is kept.
+  assert_contains "$(cat "$home_dir/accounts/profiles/beta/auth.json")" "rt_touched_acct_beta"
+}
+
+test_touch_leaves_no_live_auth_when_none_was_there() {
+  # SP-2631: logged out before touch means logged out after it.
+  local home_dir stub_dir output
+  home_dir=$(mktemp -d)
+  stub_dir=$(make_rotating_touch_codex)
+  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
+
+  output=$(PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" touch beta 2>&1) || fail "touch failed: $output"
+  [[ ! -e "$home_dir/auth.json" ]] || fail "touch left beta logged in although nothing was live before"
+  [[ ! -e "$home_dir/accounts/current_profile" ]] || fail "touch left a current_profile marker behind"
+  assert_contains "$(cat "$home_dir/accounts/profiles/beta/auth.json")" "rt_touched_acct_beta"
 }
 
 test_touch_reports_when_codex_does_not_rotate_tokens() {
@@ -2168,6 +2281,10 @@ main() {
   test_token_status_reports_both_token_expirations
   test_token_status_uses_color_and_active_marker_when_enabled
   test_touch_profile_runs_minimal_codex_exec_saves_token_and_restores_current_profile
+  test_refresh_tokens_does_not_save_another_account_switched_in_mid_refresh
+  test_touch_keeps_the_rotated_chain_when_live_tokens_moved_since_the_snapshot
+  test_touch_interrupted_restores_the_original_account_and_frees_the_lock
+  test_touch_leaves_no_live_auth_when_none_was_there
   test_touch_reports_when_codex_does_not_rotate_tokens
   test_touch_refuses_to_run_when_touch_lock_exists
   test_cron_add_lists_and_deletes_managed_touch_job
