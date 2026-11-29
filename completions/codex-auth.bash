@@ -3,8 +3,12 @@ _codex_auth_profile_names() {
   local profiles_dir="$codex_home/accounts/profiles"
   local d
   [[ -d "$profiles_dir" ]] || return 0
-  for d in "$profiles_dir"/* "$profiles_dir"/.[!.]* "$profiles_dir"/..?*; do
+  # Disjoint globs (no duplicates under dotglob); hidden dirs only if they hold a profile.
+  for d in "$profiles_dir"/[!.]* "$profiles_dir"/.[!.]* "$profiles_dir"/..?*; do
     [[ -d "$d" ]] || continue
+    case ${d##*/} in
+      .*) [[ -e "$d/auth.json" || -e "$d/meta.json" ]] || continue ;;
+    esac
     basename "$d"
   done
 }

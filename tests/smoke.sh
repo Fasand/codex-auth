@@ -1726,19 +1726,10 @@ test_list_uses_local_timezone_by_default_and_utc_when_requested() {
   cp "$home_dir/accounts/profiles/encor/auth.json" "$home_dir/auth.json"
   write_usage_fixture "$home_dir" "encor" 84 1774656360 61 1774829160
 
-  # The script captures a fixed offset from the current moment (CET or CEST),
-  # so compute the expected local time dynamically to stay DST-safe.
-  local expected_local
-  expected_local=$(TZ=Europe/Prague python3 -I -S -c "
-import datetime as dt
-local_tz = dt.datetime.now().astimezone().tzinfo
-ts = dt.datetime.fromtimestamp(1774656360, tz=dt.timezone.utc)
-loc = ts.astimezone(local_tz)
-print(loc.strftime('%H:%M ') + (loc.tzname() or 'UTC'))
-")
-
+  # The resets fall either side of the 29 Mar DST change: a fixed offset gets one wrong in any season.
   output=$(TZ=Europe/Prague NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list)
-  assert_contains "$output" "$expected_local"
+  assert_contains "$output" "01:06 CET"
+  assert_contains "$output" "02:06 CEST"
   assert_contains "$output" "28 Mar"
   assert_not_contains "$output" "00:06Z"
 
@@ -2203,6 +2194,17 @@ test_dot_prefixed_profiles_are_listed_and_dot_names_refused() {
     assert_contains "$output" "Invalid profile name"
   done
   [[ -d "$home_dir/accounts/profiles/.work" ]] || fail "remove .. must not touch the profiles"
+  mkdir -p "$home_dir/accounts/profiles/.stfolder"
+  output=$(NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list 2>&1)
+  assert_not_contains "$output" ".stfolder"
+  names=$(CODEX_HOME="$home_dir" /bin/bash -O dotglob -c 'source "$1"; _codex_auth_profile_names' _ "$ROOT_DIR/completions/codex-auth.bash" | LC_ALL=C sort | tr '\n' ' ')
+  [[ "$names" == "..x .work " ]] || fail "completion under dotglob should list each profile once and skip .stfolder, got '$names'"
+  # A profile saved as '.' before 0.13.4 lives in profiles/ itself; live auth has rotated since.
+  printf '%s\n' '{"profileName":".","accountId":"acct_dot"}' > "$home_dir/accounts/profiles/meta.json"
+  printf '%s\n' '{"tokens":{"access_token":"a1","refresh_token":"r1","account_id":"acct_dot"}}' > "$home_dir/accounts/profiles/auth.json"
+  printf '%s\n' '{"tokens":{"access_token":"a2","refresh_token":"r2","account_id":"acct_dot"}}' > "$home_dir/auth.json"
+  printf '.\n' > "$home_dir/accounts/current_profile"
+  CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" switch ..x >/dev/null 2>&1 || fail "a legacy '.' marker must not break switch"
 }
 
 test_stats_assigns_each_day_with_that_dates_own_utc_offset() {

@@ -245,9 +245,14 @@ profile_usage_path() {
 list_profile_names() {
   ensure_dirs
   local dir
-  # Names may start with a dot (.work); these globs match them but never . or ..
-  for dir in "$PROFILES_DIR"/* "$PROFILES_DIR"/.[!.]* "$PROFILES_DIR"/..?*; do
+  # Names may start with a dot (.work). The globs are disjoint even under
+  # dotglob and never match . or ..; a hidden directory holding neither
+  # auth.json nor meta.json (.stfolder, .git) is not a profile.
+  for dir in "$PROFILES_DIR"/[!.]* "$PROFILES_DIR"/.[!.]* "$PROFILES_DIR"/..?*; do
     [[ -d "$dir" ]] || continue
+    case ${dir##*/} in
+      .*) [[ -e "$dir/auth.json" || -e "$dir/meta.json" ]] || continue ;;
+    esac
     basename "$dir"
   done | sort
 }
@@ -2912,7 +2917,8 @@ find_live_profile() {
   [[ -f "$CURRENT_PROFILE_FILE" ]] && marker_name=$(cat "$CURRENT_PROFILE_FILE")
   # The marker first; else the first profile whose account matches.
   while IFS= read -r name; do
-    [[ -n "$name" && -d "$(profile_dir "$name")" ]] || continue
+    # A marker of . or .. predates their refusal (0.13.4); skip it.
+    [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
     if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; then
       printf '%s\n' "$name"
       return 0
