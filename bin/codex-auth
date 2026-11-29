@@ -133,6 +133,51 @@ require_cmd() {
   have_cmd "$1" || die "Required command not found: $1"
 }
 
+# One lock for every command that changes live or saved auth (switch, save,
+# add, touch, refresh-tokens, rename, remove), so none of them can interleave
+# and lose a rotated refresh token (SP-2629). Waits for the holder; a holder
+# that died (SIGKILL) is detected by its pid and the lock reclaimed.
+AUTH_LOCK_DIR=""
+ADD_STASH=""
+TOUCH_ARMED=0
+TOUCH_CHILD=""
+acquire_auth_lock() {
+  [[ -z "$AUTH_LOCK_DIR" ]] || return 0
+  ensure_dirs
+  local dir="$ACCOUNTS_DIR/auth.lock" tries=0 holder
+  local limit=$(( ${CODEX_AUTH_LOCK_WAIT:-60} * 5 ))
+  until mkdir "$dir" 2>/dev/null; do
+    holder=$(cat "$dir/pid" 2>/dev/null || true)
+    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+      rm -rf "$dir"
+      continue
+    fi
+    (( tries++ < limit )) || die "Another codex-auth command (pid ${holder:-unknown}) is changing auth; try again when it finishes (lock: $dir)"
+    sleep 0.2
+  done
+  printf '%s\n' "$$" > "$dir/pid"
+  AUTH_LOCK_DIR=$dir
+  trap 'on_exit' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# The only EXIT trap: put back what an interrupted command took away, then
+# free the lock.
+on_exit() {
+  if [[ -n "$TOUCH_CHILD" ]]; then
+    kill -TERM "$TOUCH_CHILD" 2>/dev/null || true
+    wait "$TOUCH_CHILD" 2>/dev/null || true
+    TOUCH_CHILD=""
+  fi
+  [[ $TOUCH_ARMED -eq 0 ]] || touch_restore || true
+  if [[ -n "$ADD_STASH" && ! -f "$AUTH_FILE" ]]; then
+    cp "$ADD_STASH" "$AUTH_FILE" 2>/dev/null || true
+  fi
+  [[ -z "$AUTH_LOCK_DIR" ]] || rm -rf "$AUTH_LOCK_DIR"
+  AUTH_LOCK_DIR=""
+}
+
 color_output_enabled() {
   [[ "${CODEX_AUTH_FORCE_COLOR:-0}" == "1" ]] && return 0
   [[ -n "${NO_COLOR:-}" ]] && return 1
@@ -2251,15 +2296,11 @@ switch_profile() {
     local current_name
     current_name=$(cat "$CURRENT_PROFILE_FILE")
     if [[ -n "$current_name" && -d "$(profile_dir "$current_name")" && -f "$AUTH_FILE" ]]; then
-      local outgoing_auth_path outgoing_meta_path
-      outgoing_auth_path=$(profile_auth_path "$current_name")
-      outgoing_meta_path=$(profile_meta_path "$current_name")
       # Only overwrite the outgoing snapshot when the live auth.json
       # verifiably belongs to that profile's account; skip silently otherwise
       # (e.g. after a manual codex login to a different account).
-      if live_auth_matches_profile "$AUTH_FILE" "$outgoing_meta_path"; then
-        cp "$AUTH_FILE" "$outgoing_auth_path"
-        write_meta_file "$current_name" "$outgoing_auth_path" "$outgoing_meta_path"
+      if [[ -f "$(profile_meta_path "$current_name")" ]]; then
+        sync_live_auth_to_profile_snapshot "$current_name" 2>/dev/null || true
       fi
     fi
   fi
@@ -2303,7 +2344,7 @@ add_profile() {
     cp "$AUTH_FILE" "$stash"
     chmod 600 "$stash" 2>/dev/null || true
     rm -f "$AUTH_FILE"
-    trap '[[ -f "$AUTH_FILE" ]] || cp "'"$stash"'" "$AUTH_FILE" 2>/dev/null || true' EXIT INT TERM
+    ADD_STASH=$stash
     if [[ -n "$outgoing" ]]; then
       note "Stashed current auth (profile '$outgoing') before login"
     else
@@ -2327,7 +2368,7 @@ add_profile() {
     if [[ -n "$stash" ]]; then
       cp "$stash" "$AUTH_FILE"
       rm -f "$stash"
-      trap - EXIT INT TERM
+      ADD_STASH=""
       note "codex login failed — restored previous auth.json"
     fi
     if [[ "$device_auth" != "1" ]]; then
@@ -2339,7 +2380,7 @@ add_profile() {
   save_profile "$profile_name"
   # Only discard the stash once the new profile is safely saved.
   [[ -z "$stash" ]] || rm -f "$stash"
-  trap - EXIT INT TERM
+  ADD_STASH=""
   render_profile_line "$profile_name" "$profile_name"
 }
 
@@ -2812,12 +2853,18 @@ sync_live_auth_to_profile_snapshot() {
 # written (same account, newer chain).
 find_live_profile() {
   find_matching_profile && return 0
-  [[ -f "$AUTH_FILE" && -f "$CURRENT_PROFILE_FILE" ]] || return 1
-  local marker_name
-  marker_name=$(cat "$CURRENT_PROFILE_FILE")
-  [[ -n "$marker_name" && -d "$(profile_dir "$marker_name")" ]] || return 1
-  live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$marker_name")" || return 1
-  printf '%s\n' "$marker_name"
+  [[ -f "$AUTH_FILE" ]] || return 1
+  local marker_name="" name
+  [[ -f "$CURRENT_PROFILE_FILE" ]] && marker_name=$(cat "$CURRENT_PROFILE_FILE")
+  # The marker first; else the first profile whose account matches.
+  while IFS= read -r name; do
+    [[ -n "$name" && -d "$(profile_dir "$name")" ]] || continue
+    if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+  done < <([[ -z "$marker_name" ]] || printf '%s\n' "$marker_name"; list_profile_names)
+  return 1
 }
 
 # Perform the same OAuth refresh grant the Codex CLI performs when its access
@@ -3059,19 +3106,11 @@ refresh_tokens_command() {
     [[ -f "$(profile_auth_path "$name")" ]] || die "Profile '$name' is missing auth.json"
   done
 
-  local lock_dir="$ACCOUNTS_DIR/refresh-tokens.lock"
-  if ! mkdir "$lock_dir" 2>/dev/null; then
-    die "Another codex-auth refresh-tokens operation is already running (lock: $lock_dir)"
-  fi
-  # An interrupt mid-loop must not leave a stale lock that permanently blocks
-  # cron rotation. (A SIGKILL still can; remove the directory by hand then.)
-  trap 'rmdir "'"$lock_dir"'" 2>/dev/null || true' EXIT INT TERM
+  acquire_auth_lock
   local failure_count=0
   for name in "${targets[@]}"; do
     refresh_tokens_for_profile "$name" "$mode" || failure_count=$((failure_count + 1))
   done
-  rmdir "$lock_dir" 2>/dev/null || true
-  trap - EXIT INT TERM
   (( failure_count == 0 ))
 }
 
@@ -3132,14 +3171,21 @@ touch_one_profile() {
   switch_profile "$profile_name" >/dev/null 2>&1
   tmp_dir=$(mktemp -d)
   codex_output=$(mktemp)
-  if "$CODEX_AUTH_CODEX_BIN" exec \
+  # In the background and waited on: bash runs the INT/TERM trap during
+  # `wait`, and on_exit stops this child before restoring auth (SP-2631 F7).
+  local codex_status=0
+  "$CODEX_AUTH_CODEX_BIN" exec \
     --ephemeral \
     --ignore-user-config \
     --ignore-rules \
     --skip-git-repo-check \
     --sandbox read-only \
     -C "$tmp_dir" \
-    'Reply with exactly: hi' >"$codex_output" 2>&1; then
+    'Reply with exactly: hi' >"$codex_output" 2>&1 </dev/null &
+  TOUCH_CHILD=$!
+  wait "$TOUCH_CHILD" || codex_status=$?
+  TOUCH_CHILD=""
+  if [[ $codex_status -eq 0 ]]; then
     if sync_live_auth_to_profile_snapshot "$profile_name"; then
       report_touch_token_change "$profile_name" "$before_auth" "$(profile_auth_path "$profile_name")" >&2
     else
@@ -3148,7 +3194,7 @@ touch_one_profile() {
       status=1
     fi
   else
-    status=$?
+    status=$codex_status
     cat "$codex_output" >&2
   fi
   rm -f "$codex_output" "$before_auth"
@@ -3178,10 +3224,7 @@ touch_command() {
   done
   require_cmd "$CODEX_AUTH_CODEX_BIN"
 
-  TOUCH_LOCK_DIR="$ACCOUNTS_DIR/touch.lock"
-  if ! mkdir "$TOUCH_LOCK_DIR" 2>/dev/null; then
-    die "Another codex-auth touch operation is already running (lock: $TOUCH_LOCK_DIR)"
-  fi
+  acquire_auth_lock
 
   # By identity, not bytes: live tokens rotated since the snapshot still
   # belong to that profile, and restoring the pre-touch bytes would put a
@@ -3199,9 +3242,8 @@ touch_command() {
     cp "$CURRENT_PROFILE_FILE" "$TOUCH_MARKER_BACKUP"
     TOUCH_HAD_MARKER=1
   fi
-  # An interrupt must still restore the original account and free the lock.
-  trap 'touch_restore' EXIT
-  trap 'exit 130' INT TERM
+  # From here an interrupt restores the original account (on_exit).
+  TOUCH_ARMED=1
 
   local failure_count=0
   for name in "${targets[@]}"; do
@@ -3213,20 +3255,26 @@ touch_command() {
     fi
   done
 
-  touch_restore
-  trap - EXIT INT TERM
+  touch_restore || failure_count=$((failure_count + 1))
 
   (( failure_count == 0 ))
 }
 
 touch_restore() {
-  [[ -n "${TOUCH_LOCK_DIR:-}" ]] || return 0
+  [[ $TOUCH_ARMED -eq 1 ]] || return 0
+  TOUCH_ARMED=0
+  # Called as `touch_restore || ...` and from the EXIT trap, where errexit is
+  # off: every step is checked by hand, and success means the live auth and
+  # marker really are back (SP-2631 F4).
+  local rc=0
   if [[ -n "$TOUCH_ORIGINAL_NAME" && -d "$(profile_dir "$TOUCH_ORIGINAL_NAME")" ]]; then
     # switch saves the live (touched) chain back to its own profile first.
-    # A subshell: a die in switch must not skip the lock cleanup below.
-    if (switch_profile "$TOUCH_ORIGINAL_NAME" >/dev/null 2>&1); then
+    (switch_profile "$TOUCH_ORIGINAL_NAME" >/dev/null 2>&1) || true
+    if cmp -s "$AUTH_FILE" "$(profile_auth_path "$TOUCH_ORIGINAL_NAME")" \
+      && [[ "$(cat "$CURRENT_PROFILE_FILE" 2>/dev/null)" == "$TOUCH_ORIGINAL_NAME" ]]; then
       note "Restored profile '$TOUCH_ORIGINAL_NAME'"
     else
+      rc=1
       note "Could not switch back to '$TOUCH_ORIGINAL_NAME'; run: codex-auth switch $TOUCH_ORIGINAL_NAME"
     fi
   else
@@ -3237,22 +3285,23 @@ touch_restore() {
       sync_live_auth_to_profile_snapshot "$live_name" >/dev/null 2>&1 || true
     fi
     if [[ $TOUCH_HAD_AUTH -eq 1 ]]; then
-      mkdir -p "$CODEX_HOME"
-      cp "$TOUCH_AUTH_BACKUP" "$AUTH_FILE"
+      mkdir -p "$CODEX_HOME" && cp "$TOUCH_AUTH_BACKUP" "$AUTH_FILE" || rc=1
     else
-      rm -f "$AUTH_FILE"
+      rm -f "$AUTH_FILE" || rc=1
     fi
     if [[ $TOUCH_HAD_MARKER -eq 1 ]]; then
-      mkdir -p "$ACCOUNTS_DIR"
-      cp "$TOUCH_MARKER_BACKUP" "$CURRENT_PROFILE_FILE"
+      mkdir -p "$ACCOUNTS_DIR" && cp "$TOUCH_MARKER_BACKUP" "$CURRENT_PROFILE_FILE" || rc=1
     else
-      rm -f "$CURRENT_PROFILE_FILE"
+      rm -f "$CURRENT_PROFILE_FILE" || rc=1
     fi
-    note "Restored original Codex auth state"
+    if [[ $rc -eq 0 ]]; then
+      note "Restored original Codex auth state"
+    else
+      note "Could not fully restore the original Codex auth state; check $AUTH_FILE"
+    fi
   fi
   rm -f "$TOUCH_AUTH_BACKUP" "$TOUCH_MARKER_BACKUP"
-  rm -rf "$TOUCH_LOCK_DIR"
-  TOUCH_LOCK_DIR=""
+  return "$rc"
 }
 
 resolve_current_executable_path() {
@@ -4565,11 +4614,13 @@ main() {
     save)
       shift
       [[ $# -eq 1 ]] || die "Usage: codex-auth save <name>"
+      acquire_auth_lock
       save_profile "$1"
       ;;
     switch)
       shift
       [[ $# -le 1 ]] || die "Usage: codex-auth switch [name]"
+      acquire_auth_lock
       switch_profile "${1:-}"
       ;;
     add)
@@ -4593,6 +4644,7 @@ main() {
         shift
       done
       [[ -n "$add_target" ]] || die "Usage: codex-auth add <name> [--device-auth]"
+      acquire_auth_lock
       add_profile "$add_target" "$add_device_auth"
       ;;
     stats|statistics)
@@ -4716,11 +4768,13 @@ main() {
     rename)
       shift
       [[ $# -eq 2 ]] || die "Usage: codex-auth rename <old> <new>"
+      acquire_auth_lock
       rename_profile "$1" "$2"
       ;;
     remove|rm|delete)
       shift
       [[ $# -eq 1 ]] || die "Usage: codex-auth remove <name>"
+      acquire_auth_lock
       remove_profile "$1"
       ;;
     version|-v|--version)
