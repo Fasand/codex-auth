@@ -246,12 +246,12 @@ list_profile_names() {
   ensure_dirs
   local dir
   # Names may start with a dot (.work). The globs are disjoint even under
-  # dotglob and never match . or ..; a hidden directory holding neither
-  # auth.json nor meta.json (.stfolder, .git) is not a profile.
+  # dotglob and never match . or ..; a hidden directory is a profile only with
+  # a valid name and an auth.json (so .stfolder or ".work backup" are skipped).
   for dir in "$PROFILES_DIR"/[!.]* "$PROFILES_DIR"/.[!.]* "$PROFILES_DIR"/..?*; do
     [[ -d "$dir" ]] || continue
     case ${dir##*/} in
-      .*) [[ -e "$dir/auth.json" || -e "$dir/meta.json" ]] || continue ;;
+      .*) [[ ${dir##*/} =~ ^[A-Za-z0-9._-]+$ && -f "$dir/auth.json" ]] || continue ;;
     esac
     basename "$dir"
   done | sort
@@ -2304,6 +2304,7 @@ switch_profile() {
   src="$dir/auth.json"
   [[ -f "$src" ]] || die "Profile '$target' is missing auth.json"
 
+  refuse_legacy_marker
   # Pre-switch: save live auth.json back to the profile it belongs to, found
   # by account identity (the marker can be missing or wrong). Live auth that
   # matches no profile (a manual codex login) is left unsaved, as before; a
@@ -2333,6 +2334,7 @@ add_profile() {
   # whatever tokens they find in auth.json server-side, which is exactly how a
   # previously working profile gets its refresh token invalidated. With no
   # auth.json present there is nothing to revoke.
+  refuse_legacy_marker
   local stash="" outgoing=""
   if [[ -f "$AUTH_FILE" ]]; then
     # The live tokens may have rotated since the snapshot was written: save the
@@ -2910,6 +2912,18 @@ PY
 # The profile the live auth.json belongs to: a byte-identical snapshot, or the
 # marker's profile when Codex rotated the live tokens since the snapshot was
 # written (same account, newer chain).
+# A profile saved as . or .. before 0.13.4 lives in profiles/ itself and can no
+# longer be named. If live auth is still that login, stop before switch, add or
+# touch overwrite its only current tokens.
+refuse_legacy_marker() {
+  [[ -f "$AUTH_FILE" && -f "$CURRENT_PROFILE_FILE" ]] || return 0
+  local marker
+  marker=$(cat "$CURRENT_PROFILE_FILE")
+  [[ "$marker" == "." || "$marker" == ".." ]] || return 0
+  find_matching_profile >/dev/null && return 0
+  die "Live auth.json belongs to profile '$marker', a name codex-auth no longer accepts. Save it under a new name first: codex-auth save <name>"
+}
+
 find_live_profile() {
   find_matching_profile && return 0
   [[ -f "$AUTH_FILE" ]] || return 1
@@ -2917,7 +2931,8 @@ find_live_profile() {
   [[ -f "$CURRENT_PROFILE_FILE" ]] && marker_name=$(cat "$CURRENT_PROFILE_FILE")
   # The marker first; else the first profile whose account matches.
   while IFS= read -r name; do
-    # A marker of . or .. predates their refusal (0.13.4); skip it.
+    # A marker of . or .. predates their refusal (0.13.4): refuse_legacy_marker
+    # stops the commands that would overwrite its live tokens.
     [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
     if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; then
       printf '%s\n' "$name"
@@ -3333,6 +3348,7 @@ touch_command() {
   # By identity, not bytes: live tokens rotated since the snapshot still
   # belong to that profile, and restoring the pre-touch bytes would put a
   # superseded refresh token back live (SP-2630).
+  refuse_legacy_marker
   TOUCH_ORIGINAL_NAME=$(find_live_profile || true)
   TOUCH_HAD_AUTH=0
   TOUCH_HAD_MARKER=0

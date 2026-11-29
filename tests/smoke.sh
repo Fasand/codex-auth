@@ -2204,7 +2204,21 @@ test_dot_prefixed_profiles_are_listed_and_dot_names_refused() {
   printf '%s\n' '{"tokens":{"access_token":"a1","refresh_token":"r1","account_id":"acct_dot"}}' > "$home_dir/accounts/profiles/auth.json"
   printf '%s\n' '{"tokens":{"access_token":"a2","refresh_token":"r2","account_id":"acct_dot"}}' > "$home_dir/auth.json"
   printf '.\n' > "$home_dir/accounts/current_profile"
-  CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" switch ..x >/dev/null 2>&1 || fail "a legacy '.' marker must not break switch"
+  status=0
+  output=$(CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" switch ..x 2>&1) || status=$?
+  [[ $status -ne 0 ]] || fail "switch must not overwrite the live tokens of a legacy '.' profile"
+  assert_contains "$output" "Save it under a new name first"
+  CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" save dot >/dev/null 2>&1 || fail "save should keep the legacy login"
+  CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" switch ..x >/dev/null 2>&1 || fail "switch should work once the legacy login is saved"
+  grep -q '"r2"' "$home_dir/accounts/profiles/dot/auth.json" || fail "the saved legacy login should keep its rotated tokens"
+  mkdir -p "$home_dir/accounts/profiles/.meta-only" "$home_dir/accounts/profiles/.work backup"
+  printf '{}\n' > "$home_dir/accounts/profiles/.meta-only/meta.json"
+  cp "$home_dir/accounts/profiles/.work/auth.json" "$home_dir/accounts/profiles/.work backup/auth.json"
+  output=$(NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" list 2>&1)
+  assert_not_contains "$output" ".meta-only"
+  assert_not_contains "$output" ".work backup"
+  names=$(CODEX_HOME="$home_dir" /bin/bash -O failglob -c 'source "$1"; _codex_auth_profile_names' _ "$ROOT_DIR/completions/codex-auth.bash" 2>&1 | LC_ALL=C sort | tr '\n' ' ')
+  [[ "$names" == "..x .work dot " ]] || fail "completion under failglob should list the profiles, got '$names'"
 }
 
 test_stats_assigns_each_day_with_that_dates_own_utc_offset() {
