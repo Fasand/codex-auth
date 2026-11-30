@@ -2,6 +2,15 @@
 
 Newest releases go at the top.
 
+## 0.13.3 - 2026-11-29
+
+- `refresh-tokens` on the active account no longer saves another account's credentials into its snapshot when live auth changes mid-refresh. Live auth is now copied once and checked on that copy before it replaces any snapshot.
+- Account matching now also compares the email when both sides carry one, so two logins in the same Team workspace (same `account_id`) are no longer mixed up. Saving never replaces a snapshot with older tokens; the skipped live copy is kept at `<profile>/auth.json.live-older`.
+- `touch` recognises the active account by identity when Codex has rotated its tokens since the snapshot, so it no longer puts the superseded pre-touch tokens back live.
+- `switch`, `save`, `add`, `touch`, `refresh-tokens`, `refresh`, `reset`, `rename` and `remove` now share one lock (a kernel `flock` on `accounts/auth.lock`, replacing `touch.lock` and `refresh-tokens.lock`), so a switch can no longer land mid-refresh and lose a freshly rotated refresh token. A second command waits up to 60 s; the lock is released when its holder exits, even after `kill -9`.
+- A token refresh on the active account writes the new chain to the profile snapshot before live auth, and `switch` and `add` save the outgoing live tokens to the profile they belong to by account identity, so a missing or wrong marker no longer drops rotated tokens. A switch whose save fails stops instead of overwriting live auth.
+- An interrupted `touch` (Ctrl-C, SIGTERM) stops the running `codex exec`, switches back to the original account and frees the lock. A `touch` started while logged out leaves you logged out. A failed restore is reported as a failure.
+
 ## 0.13.2 - 2026-11-29
 
 - Security: every embedded Python helper now runs with `python3 -I -S -X utf8`, so a `json.py`, `base64.py` or similar file in the directory you run `codex-auth` from can no longer execute with access to your saved credentials. `PYTHON*` environment variables, `site` and `.pth` startup hooks are ignored too, and output is always UTF-8.
