@@ -2,6 +2,11 @@
 
 Newest releases go at the top.
 
+## 0.13.4 - 2026-11-29
+
+- Profiles whose names start with a dot (such as `.work`) now show up in `list`, `refresh-tokens --all`, scheduled touches and shell completion. The names `.` and `..` are refused; if the live login is still a profile saved under one of them, `switch`, `add` and `touch` ask you to `save` it under a new name first.
+- Local times and the daily and Today totals in `stats` and `list` use the UTC offset of each date, not today's, so sessions near midnight on the other side of a daylight-saving change land on the right day.
+
 ## 0.13.3 - 2026-11-29
 
 - `refresh-tokens` on the active account no longer saves another account's credentials into its snapshot when live auth changes mid-refresh. Live auth is now copied once and checked on that copy before it replaces any snapshot.

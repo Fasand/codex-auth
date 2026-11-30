@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.13.3"
+APP_VERSION="0.13.4"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -223,6 +223,7 @@ validate_profile_name() {
   local name=${1:-}
   [[ -n "$name" ]] || die "Profile name is required"
   [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid profile name '$name' (allowed: letters, numbers, dot, underscore, hyphen)"
+  [[ "$name" != "." && "$name" != ".." ]] || die "Invalid profile name '$name'"
 }
 
 profile_dir() {
@@ -244,8 +245,14 @@ profile_usage_path() {
 list_profile_names() {
   ensure_dirs
   local dir
-  for dir in "$PROFILES_DIR"/*; do
+  # Names may start with a dot (.work). The globs are disjoint even under
+  # dotglob and never match . or ..; a hidden directory is a profile only with
+  # a valid name and an auth.json (so .stfolder or ".work backup" are skipped).
+  for dir in "$PROFILES_DIR"/[!.]* "$PROFILES_DIR"/.[!.]* "$PROFILES_DIR"/..?*; do
     [[ -d "$dir" ]] || continue
+    case ${dir##*/} in
+      .*) [[ ${dir##*/} =~ ^[A-Za-z0-9._-]+$ && -f "$dir/auth.json" ]] || continue ;;
+    esac
     basename "$dir"
   done | sort
 }
@@ -762,7 +769,7 @@ derived = usage.get('derived') or {}
 session = usage.get('session') or {}
 last_error = usage.get('lastRefreshError') or {}
 is_active = profile_name == active_name
-local_tz = dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
 
 def first_value(*values):
@@ -1419,7 +1426,7 @@ def parse_dt(value):
 
 now_override = os.environ.get('CODEX_AUTH_NOW')
 now_utc = parse_dt(now_override) if now_override else dt.datetime.now(dt.timezone.utc)
-local_tz = dt.timezone.utc if use_utc == '1' else (dt.datetime.now().astimezone().tzinfo or dt.timezone.utc)
+local_tz = dt.timezone.utc if use_utc == '1' else None  # None: each instant gets its own local offset (DST)
 now_local = now_utc.astimezone(local_tz)
 
 
@@ -2115,7 +2122,7 @@ import sys
 
 meta = json.load(open(sys.argv[1]))
 use_utc = sys.argv[2] == '1'
-local_tz = dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
 
 def format_datetime(value):
@@ -2297,6 +2304,7 @@ switch_profile() {
   src="$dir/auth.json"
   [[ -f "$src" ]] || die "Profile '$target' is missing auth.json"
 
+  refuse_legacy_marker
   # Pre-switch: save live auth.json back to the profile it belongs to, found
   # by account identity (the marker can be missing or wrong). Live auth that
   # matches no profile (a manual codex login) is left unsaved, as before; a
@@ -2326,6 +2334,7 @@ add_profile() {
   # whatever tokens they find in auth.json server-side, which is exactly how a
   # previously working profile gets its refresh token invalidated. With no
   # auth.json present there is nothing to revoke.
+  refuse_legacy_marker
   local stash="" outgoing=""
   if [[ -f "$AUTH_FILE" ]]; then
     # The live tokens may have rotated since the snapshot was written: save the
@@ -2634,7 +2643,7 @@ profile_name, auth_path, use_utc, active_name = sys.argv[1:5]
 use_utc = use_utc == '1'
 obj = json.loads(Path(auth_path).read_text())
 tokens = obj.get('tokens') or {}
-local_tz = dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
 def claims(token):
     if not isinstance(token, str) or '.' not in token:
@@ -2903,6 +2912,19 @@ PY
 # The profile the live auth.json belongs to: a byte-identical snapshot, or the
 # marker's profile when Codex rotated the live tokens since the snapshot was
 # written (same account, newer chain).
+# A profile saved as . or .. before 0.13.4 lives in profiles/ itself and can no
+# longer be named. If live auth is still that login, stop before switch, add or
+# touch overwrite its only current tokens.
+refuse_legacy_marker() {
+  [[ -f "$AUTH_FILE" && -f "$CURRENT_PROFILE_FILE" ]] || return 0
+  local marker
+  marker=$(cat "$CURRENT_PROFILE_FILE")
+  [[ "$marker" == "." || "$marker" == ".." ]] || return 0
+  # A named profile that claims the live login (by bytes or identity) saves it.
+  find_live_profile >/dev/null && return 0
+  die "Live auth.json belongs to profile '$marker', a name codex-auth no longer accepts. Save it under a new name first: codex-auth save <name>"
+}
+
 find_live_profile() {
   find_matching_profile && return 0
   [[ -f "$AUTH_FILE" ]] || return 1
@@ -2910,7 +2932,9 @@ find_live_profile() {
   [[ -f "$CURRENT_PROFILE_FILE" ]] && marker_name=$(cat "$CURRENT_PROFILE_FILE")
   # The marker first; else the first profile whose account matches.
   while IFS= read -r name; do
-    [[ -n "$name" && -d "$(profile_dir "$name")" ]] || continue
+    # A marker of . or .. predates their refusal (0.13.4): refuse_legacy_marker
+    # stops the commands that would overwrite its live tokens.
+    [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
     if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; then
       printf '%s\n' "$name"
       return 0
@@ -3325,6 +3349,7 @@ touch_command() {
   # By identity, not bytes: live tokens rotated since the snapshot still
   # belong to that profile, and restoring the pre-touch bytes would put a
   # superseded refresh token back live (SP-2630).
+  refuse_legacy_marker
   TOUCH_ORIGINAL_NAME=$(find_live_profile || true)
   TOUCH_HAD_AUTH=0
   TOUCH_HAD_MARKER=0

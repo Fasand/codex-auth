@@ -3,10 +3,18 @@ _codex_auth_profile_names() {
   local profiles_dir="$codex_home/accounts/profiles"
   local d
   [[ -d "$profiles_dir" ]] || return 0
-  for d in "$profiles_dir"/*; do
-    [[ -d "$d" ]] || continue
-    basename "$d"
-  done
+  # Disjoint globs (no duplicates under dotglob); hidden dirs only if they hold a
+  # profile. The subshell keeps failglob/nullglob changes out of the user's shell.
+  (
+    shopt -u failglob 2>/dev/null
+    for d in "$profiles_dir"/[!.]* "$profiles_dir"/.[!.]* "$profiles_dir"/..?*; do
+      [[ -d "$d" ]] || continue
+      case ${d##*/} in
+        .*) [[ ${d##*/} =~ ^[A-Za-z0-9._-]+$ && -f "$d/auth.json" ]] || continue ;;
+      esac
+      basename "$d"
+    done
+  )
 }
 
 _codex_auth_cron_job_ids() {
