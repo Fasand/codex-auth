@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.13.1"
+APP_VERSION="0.13.2"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -228,7 +228,7 @@ clear_current_profile_marker_if_matches() {
 extract_meta_json() {
   local profile_name=$1
   local auth_path=$2
-  python3 - "$profile_name" "$auth_path" <<'PY'
+  python3 -I -S -X utf8 - "$profile_name" "$auth_path" <<'PY'
 import base64
 import datetime as dt
 import json
@@ -301,7 +301,7 @@ live_auth_matches_profile() {
   local auth_file=$1
   local meta_path=$2
   [[ -f "$auth_file" && -f "$meta_path" ]] || return 1
-  python3 - "$auth_file" "$meta_path" <<'PY'
+  python3 -I -S -X utf8 - "$auth_file" "$meta_path" <<'PY'
 import base64
 import json
 import sys
@@ -349,7 +349,7 @@ PY
 
 latest_session_snapshot_json() {
   local sessions_dir=$1
-  python3 - "$sessions_dir" <<'PY'
+  python3 -I -S -X utf8 - "$sessions_dir" <<'PY'
 import datetime as dt
 import json
 import math
@@ -444,7 +444,7 @@ refresh_usage_python() {
   local include_session=${3:-0}
   local session_json=${4:-}
   local profile_name=${5:-}
-  python3 - "$auth_path" "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$profile_name" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
+  python3 -I -S -X utf8 - "$auth_path" "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$profile_name" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
 import datetime as dt
 import json
 import os
@@ -646,7 +646,7 @@ record_profile_refresh_error() {
   local usage_path=$2
   local message=$3
   local source=${4:-usage}
-  python3 - "$profile_name" "$usage_path" "$message" "$source" <<'PY'
+  python3 -I -S -X utf8 - "$profile_name" "$usage_path" "$message" "$source" <<'PY'
 import datetime as dt
 import json
 import re
@@ -696,7 +696,7 @@ profile_display_payload_json() {
   local usage_path=$3
   local active_name=${4:-}
   local use_utc=${5:-0}
-  python3 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" <<'PY'
+  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" <<'PY'
 import datetime as dt
 import json
 import sys
@@ -881,7 +881,7 @@ render_profile_line() {
   meta_path=$(profile_meta_path "$profile_name")
   usage_path=$(profile_usage_path "$profile_name")
   payload_json=$(profile_display_payload_json "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc")
-  python3 - "$payload_json" <<'PY'
+  python3 -I -S -X utf8 - "$payload_json" <<'PY'
 import json
 import os
 import re
@@ -960,7 +960,7 @@ profile_switch_row_tsv() {
   local meta_path usage_path
   meta_path=$(profile_meta_path "$profile_name")
   usage_path=$(profile_usage_path "$profile_name")
-  python3 - "$profile_name" "$meta_path" "$usage_path" "$active_name" <<'PY'
+  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -1174,7 +1174,7 @@ render_profile_table() {
     color_enabled=1
   fi
 
-  python3 - "$payload_file" "$color_enabled" <<'PY'
+  python3 -I -S -X utf8 - "$payload_file" "$color_enabled" <<'PY'
 import json
 import os
 import re
@@ -1324,7 +1324,7 @@ render_session_stats() {
   local focus_period=${3:-30d}
   local daily_limit=${4:-31}
   local force_recompute=${5:-0}
-  python3 - "$mode" "$SESSIONS_DIR" "$DEFAULT_PRICING_URL" "$DEFAULT_PRICING_CACHE_PATH" "$DEFAULT_PRICING_CACHE_TTL_SECONDS" "$use_utc" "$focus_period" "$daily_limit" "$DEFAULT_SESSION_STATS_CACHE_PATH" "$force_recompute" <<'PY'
+  python3 -I -S -X utf8 - "$mode" "$SESSIONS_DIR" "$DEFAULT_PRICING_URL" "$DEFAULT_PRICING_CACHE_PATH" "$DEFAULT_PRICING_CACHE_TTL_SECONDS" "$use_utc" "$focus_period" "$daily_limit" "$DEFAULT_SESSION_STATS_CACHE_PATH" "$force_recompute" <<'PY'
 import datetime as dt
 import html
 import json
@@ -2057,7 +2057,7 @@ show_current() {
   local tmp_meta
   tmp_meta=$(mktemp)
   extract_meta_json "untracked" "$AUTH_FILE" > "$tmp_meta"
-  python3 - "$tmp_meta" "$use_utc" <<'PY'
+  python3 -I -S -X utf8 - "$tmp_meta" "$use_utc" <<'PY'
 import datetime as dt
 import json
 import sys
@@ -2160,7 +2160,7 @@ warn_if_restored_token_stale() {
   local profile_name=$1
   local auth_path=$2
   local reason
-  reason=$(python3 - "$auth_path" <<'PY'
+  reason=$(python3 -I -S -X utf8 - "$auth_path" <<'PY'
 import base64
 import datetime as dt
 import json
@@ -2360,7 +2360,7 @@ reset_command() {
   error=$(refresh_usage_for_profile "$profile_name") || die "$error"
   echo "Before:"
   render_profile_line "$profile_name" "$active_name"
-  python3 - "$usage_path" "$profile_name" "$confirmed" <<'PY'
+  python3 -I -S -X utf8 - "$usage_path" "$profile_name" "$confirmed" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -2381,7 +2381,7 @@ if not confirmed:
 PY
   local before_figures
   before_figures=$(usage_used_percents "$usage_path")
-  python3 - "$(profile_auth_path "$profile_name")" "${CODEX_AUTH_RESET_CREDITS_URL:-$DEFAULT_RESET_CREDITS_URL}" "$APP_VERSION" "$profile_name" <<'PY'
+  python3 -I -S -X utf8 - "$(profile_auth_path "$profile_name")" "${CODEX_AUTH_RESET_CREDITS_URL:-$DEFAULT_RESET_CREDITS_URL}" "$APP_VERSION" "$profile_name" <<'PY'
 import json
 import sys
 import urllib.error
@@ -2467,7 +2467,7 @@ PY
 # Endpoint plus used percentages: an unused window's reset time moves on every
 # fetch, and the fallback endpoint counts a different limit bucket.
 usage_used_percents() {
-  python3 - "$1" <<'PY'
+  python3 -I -S -X utf8 - "$1" <<'PY'
 import json
 import sys
 
@@ -2488,7 +2488,7 @@ PY
 
 # True when a window reported by the same endpoint before and now has moved.
 usage_moved() {
-  python3 - "$1" "$(usage_used_percents "$2")" <<'PY'
+  python3 -I -S -X utf8 - "$1" "$(usage_used_percents "$2")" <<'PY'
 import json
 import sys
 
@@ -2578,7 +2578,7 @@ token_status_payload_json() {
   local auth_path=$2
   local use_utc=${3:-0}
   local active_name=${4:-}
-  python3 - "$profile_name" "$auth_path" "$use_utc" "$active_name" <<'PY'
+  python3 -I -S -X utf8 - "$profile_name" "$auth_path" "$use_utc" "$active_name" <<'PY'
 import base64
 import datetime as dt
 import json
@@ -2672,7 +2672,7 @@ PY
 
 render_token_status_table() {
   local payload_file=$1
-  python3 - "$payload_file" <<'PY'
+  python3 -I -S -X utf8 - "$payload_file" <<'PY'
 import json
 import os
 import sys
@@ -2805,7 +2805,7 @@ refresh_tokens_python() {
   local auth_path=$1
   local mode=${2:-auto}
   local profile_name=${3:-}
-  python3 - "$auth_path" "$mode" "$profile_name" \
+  python3 -I -S -X utf8 - "$auth_path" "$mode" "$profile_name" \
     "${CODEX_AUTH_TOKEN_URL:-$DEFAULT_TOKEN_URL}" \
     "${CODEX_AUTH_OAUTH_CLIENT_ID:-$DEFAULT_OAUTH_CLIENT_ID}" \
     "$DEFAULT_REFRESH_TOKENS_MIN_VALID_SECONDS" <<'PY'
@@ -2981,7 +2981,7 @@ refresh_tokens_for_profile() {
   fi
   rm -f "$error_file"
   # A successful rotation clears any earlier rotation failure for this profile.
-  python3 - "$usage_path" <<'PY' || true
+  python3 -I -S -X utf8 - "$usage_path" <<'PY' || true
 import json
 import sys
 from pathlib import Path
@@ -2997,7 +2997,7 @@ if isinstance(error, dict) and error.get('source') == 'refresh-tokens':
     path.write_text(json.dumps(usage, indent=2, sort_keys=True), encoding='utf-8')
 PY
 
-  python3 - "$profile_name" "$result" <<'PY' >&2
+  python3 -I -S -X utf8 - "$profile_name" "$result" <<'PY' >&2
 import json
 import sys
 
@@ -3053,7 +3053,7 @@ report_touch_token_change() {
   local profile_name=$1
   local before_path=$2
   local after_path=$3
-  python3 - "$profile_name" "$before_path" "$after_path" <<'PY'
+  python3 -I -S -X utf8 - "$profile_name" "$before_path" "$after_path" <<'PY'
 import hashlib
 import json
 import sys
@@ -3205,7 +3205,7 @@ touch_command() {
 
 resolve_current_executable_path() {
   local script_ref=${1:-${BASH_SOURCE[0]:-$0}}
-  python3 - "$script_ref" <<'PY'
+  python3 -I -S -X utf8 - "$script_ref" <<'PY'
 import os
 import shutil
 import sys
@@ -3224,7 +3224,7 @@ PY
 }
 
 shell_quote() {
-  python3 - "$1" <<'PY'
+  python3 -I -S -X utf8 - "$1" <<'PY'
 import shlex
 import sys
 
@@ -3311,7 +3311,7 @@ cron_with_lock() {
 
 cron_jobs_json_from_file() {
   local crontab_file=$1
-  python3 - "$crontab_file" <<'PY'
+  python3 -I -S -X utf8 - "$crontab_file" <<'PY'
 import json
 import re
 import sys
@@ -3370,7 +3370,7 @@ render_cron_jobs_table() {
     color_enabled=1
   fi
 
-  python3 - "$jobs_file" "$color_enabled" <<'PY'
+  python3 -I -S -X utf8 - "$jobs_file" "$color_enabled" <<'PY'
 import json
 import os
 import sys
@@ -3450,7 +3450,7 @@ cron_job_tsv_from_file() {
   local jobs_file
   jobs_file=$(mktemp)
   cron_jobs_json_from_file "$crontab_file" > "$jobs_file"
-  python3 - "$jobs_file" <<'PY'
+  python3 -I -S -X utf8 - "$jobs_file" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -3474,7 +3474,7 @@ cron_has_job_id() {
 }
 
 cron_slug() {
-  python3 - "$1" <<'PY'
+  python3 -I -S -X utf8 - "$1" <<'PY'
 import re
 import sys
 
@@ -3498,7 +3498,7 @@ validate_cron_time() {
 
 validate_cron_expression() {
   local expression=${1:-}
-  python3 - "$expression" <<'PY'
+  python3 -I -S -X utf8 - "$expression" <<'PY'
 import sys
 
 parts = sys.argv[1].split()
@@ -3606,7 +3606,7 @@ cron_resolve_codex_bin() {
   local resolved
   resolved=$(command -v "$CODEX_AUTH_CODEX_BIN" 2>/dev/null || true)
   [[ -n "$resolved" ]] || die "Required command not found: $CODEX_AUTH_CODEX_BIN"
-  python3 - "$resolved" <<'PY'
+  python3 -I -S -X utf8 - "$resolved" <<'PY'
 import os
 import sys
 
@@ -4067,7 +4067,7 @@ cron_delete_jobs_locked() {
   deleted_file=$(mktemp)
   cron_read_current > "$crontab_file"
 
-  python3 - "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "${ids[@]}" <<'PY'
+  python3 -I -S -X utf8 - "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "${ids[@]}" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -4333,7 +4333,7 @@ print_release_notes_since() {
   local notes
   notes=$(curl -fsSL --connect-timeout 2 --max-time 4 "$from_base/RELEASE_NOTES" 2>/dev/null) || return 0
   [[ -n "$notes" ]] || return 0
-  CODEX_AUTH_RELEASE_NOTES="$notes" python3 - "$old_version" <<'PY' >&2 || true
+  CODEX_AUTH_RELEASE_NOTES="$notes" python3 -I -S -X utf8 - "$old_version" <<'PY' >&2 || true
 import os
 import re
 import sys
@@ -4369,7 +4369,7 @@ PY
 }
 
 is_newer_version() {
-  python3 - "$1" "$2" <<'PY'
+  python3 -I -S -X utf8 - "$1" "$2" <<'PY'
 import re
 import sys
 
