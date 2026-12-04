@@ -1762,6 +1762,22 @@ def classify_window(event, period_key):
     raise ValueError(f'Unknown period {period_key}')
 
 
+def event_cost(event):
+    """(cost in USD, 'exact' | 'fallback'), or (None, 'none') when no rate applies."""
+    rates = pricing_models.get(event['model']) if event['model'] else None
+    mode = 'exact'
+    if rates is None and fallback_model:
+        rates = pricing_models.get(fallback_model)
+        mode = 'fallback'
+    if rates is None:
+        return None, 'none'
+    cached_input = int(event['cached_input_tokens'])
+    non_cached_input = max(0, int(event['input_tokens']) - cached_input)
+    cached_rate = rates['cached_input'] if rates.get('cached_input') is not None else rates['input']
+    cost = (non_cached_input * rates['input'] + cached_input * cached_rate + int(event['output_tokens']) * rates['output']) / 1_000_000.0
+    return cost, mode
+
+
 def summarize(event_subset):
     sessions = set()
     active_days = set()
@@ -1771,9 +1787,13 @@ def summarize(event_subset):
     fallback_tokens = 0
     unpriced_tokens = 0
     cost_total = 0.0 if pricing else None
+    daily = {}
     for event in event_subset:
         sessions.add(event['session_id'])
         active_days.add(event['local_date'])
+        day = daily.setdefault(event['local_date'], {'date': event['local_date'], 'sessions': set(), 'total_tokens': 0, 'cost': 0.0, 'cost_available': pricing is not None})
+        day['sessions'].add(event['session_id'])
+        day['total_tokens'] += int(event['total_tokens'])
         for key in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens', 'total_tokens'):
             totals[key] += int(event[key])
         model_key = event['model'] or 'unknown'
@@ -1793,23 +1813,16 @@ def summarize(event_subset):
         for key in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens', 'total_tokens'):
             row[key] += int(event[key])
         if pricing:
-            rates = pricing_models.get(event['model']) if event['model'] else None
-            cost_mode = 'exact'
-            if rates is None and fallback_model:
-                rates = pricing_models.get(fallback_model)
-                cost_mode = 'fallback'
-            if rates is None:
+            cost, cost_mode = event_cost(event)
+            if cost is None:
                 unpriced_tokens += int(event['total_tokens'])
                 row['cost_available'] = False
                 row['cost_mode'] = 'none'
+                day['cost_available'] = False
             else:
-                non_cached_input = max(0, int(event['input_tokens']) - int(event['cached_input_tokens']))
-                cached_input = int(event['cached_input_tokens'])
-                output = int(event['output_tokens'])
-                cached_rate = rates['cached_input'] if rates.get('cached_input') is not None else rates['input']
-                event_cost = ((non_cached_input * rates['input']) + (cached_input * cached_rate) + (output * rates['output'])) / 1_000_000.0
-                cost_total += event_cost
-                row['cost'] += event_cost
+                cost_total += cost
+                row['cost'] += cost
+                day['cost'] += cost
                 if cost_mode == 'fallback':
                     row['cost_mode'] = 'fallback'
                     fallback_tokens += int(event['total_tokens'])
@@ -1819,23 +1832,6 @@ def summarize(event_subset):
             unpriced_tokens += int(event['total_tokens'])
             row['cost_available'] = False
             row['cost_mode'] = 'none'
-    daily = {}
-    for event in event_subset:
-        row = daily.setdefault(event['local_date'], {'date': event['local_date'], 'sessions': set(), 'total_tokens': 0, 'cost': 0.0, 'cost_available': pricing is not None})
-        row['sessions'].add(event['session_id'])
-        row['total_tokens'] += int(event['total_tokens'])
-        if pricing:
-            rates = pricing_models.get(event['model']) if event['model'] else None
-            if rates is None and fallback_model:
-                rates = pricing_models.get(fallback_model)
-            if rates is None:
-                row['cost_available'] = False
-            else:
-                non_cached_input = max(0, int(event['input_tokens']) - int(event['cached_input_tokens']))
-                cached_input = int(event['cached_input_tokens'])
-                output = int(event['output_tokens'])
-                cached_rate = rates['cached_input'] if rates.get('cached_input') is not None else rates['input']
-                row['cost'] += ((non_cached_input * rates['input']) + (cached_input * cached_rate) + (output * rates['output'])) / 1_000_000.0
     daily_rows = [{'date': row['date'], 'sessions': len(row['sessions']), 'total_tokens': row['total_tokens'], 'cost': row['cost'] if row['cost_available'] else None} for row in daily.values()]
     daily_rows.sort(key=lambda item: item['date'], reverse=True)
     model_list = []
@@ -2794,7 +2790,7 @@ for row in plain_values:
         widths[index] = max(widths[index], len(str(item)))
 
 def pad(value, width):
-    return str(value) + (' ' * max(0, width - len(str(value))))
+    return str(value).ljust(width)
 
 print('  '.join(paint(pad(header, widths[index]), 'CODEX_AUTH_THEME_HEADER_STYLE') for index, header in enumerate(headers)).rstrip())
 for plain, colored in zip(plain_values, colored_values):
