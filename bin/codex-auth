@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.13.4"
+APP_VERSION="0.13.5"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -2384,6 +2384,13 @@ add_profile() {
     fi
     die "codex login did not complete successfully"
   fi
+  # A fresh login invalidates the account's earlier refresh token, so it
+  # replaces the profile that already holds this account (SP-2644).
+  local other
+  if other=$(login_saved_as_other "$profile_name"); then
+    note "This login is already saved as '$other'; saving the fresh login there instead of as '$profile_name'"
+    profile_name=$other
+  fi
   save_profile "$profile_name"
   # Only discard the stash once the new profile is safely saved.
   [[ -z "$stash" ]] || rm -f "$stash"
@@ -2919,6 +2926,23 @@ refuse_legacy_marker() {
   # A named profile that claims the live login (by bytes or identity) saves it.
   find_live_profile >/dev/null && return 0
   die "Live auth.json belongs to profile '$marker', a name codex-auth no longer accepts. Save it under a new name first: codex-auth save <name>"
+}
+
+# Another profile that already holds the live login (same bytes or same
+# account). Two names for one login share one single-use refresh token, so
+# bulk rotation spends it twice and kills one of them (SP-2644).
+login_saved_as_other() {
+  local name=$1 other
+  [[ -f "$AUTH_FILE" ]] || return 1
+  while IFS= read -r other; do
+    [[ "$other" != "$name" && -f "$(profile_auth_path "$other")" ]] || continue
+    if cmp -s "$AUTH_FILE" "$(profile_auth_path "$other")" \
+      || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$other")"; then
+      printf '%s\n' "$other"
+      return 0
+    fi
+  done < <(list_profile_names)
+  return 1
 }
 
 find_live_profile() {
@@ -4747,6 +4771,12 @@ main() {
       shift
       [[ $# -eq 1 ]] || die "Usage: codex-auth save <name>"
       acquire_auth_lock
+      validate_profile_name "$1"
+      require_auth_file
+      local other
+      if other=$(login_saved_as_other "$1"); then
+        die "This login is already saved as '$other'. Update it with: codex-auth save $other (or rename it: codex-auth rename $other $1)"
+      fi
       save_profile "$1"
       ;;
     switch)

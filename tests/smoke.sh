@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.13.4"
+EXPECTED_VERSION="0.13.5"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -561,7 +561,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-11-29"
+  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-04"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -1535,6 +1535,49 @@ SCRIPT
   assert_contains "$(cat "$home_dir/auth.json")" "acct_new"
 }
 
+test_one_login_cannot_be_saved_under_two_names() {
+  # SP-2644: two names for one login share one single-use refresh token, so
+  # refresh-tokens --all spends it twice and kills one of the profiles.
+  local home_dir stub_dir output status=0
+  home_dir=$(mktemp -d)
+  stub_dir=$(mktemp -d)
+  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
+  cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
+  output=$(NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" save beta 2>&1) || status=$?
+  [[ $status -ne 0 ]] || fail "save must refuse a login already saved as alpha"
+  assert_contains "$output" "already saved as 'alpha'"
+  [[ ! -e "$home_dir/accounts/profiles/beta" ]] || fail "a refused save must not create the profile"
+  # Same account after Codex rotated the live tokens: identity, not bytes.
+  printf '%s\n' '{"tokens":{"access_token":"a2","refresh_token":"rt_rotated","account_id":"acct_alpha"}}' > "$home_dir/auth.json"
+  status=0
+  output=$(NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" save beta 2>&1) || status=$?
+  [[ $status -ne 0 ]] || fail "save must refuse the rotated alpha login under another name"
+  CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save alpha >/dev/null 2>&1 || fail "re-saving alpha should work"
+  grep -q rt_rotated "$home_dir/accounts/profiles/alpha/auth.json" || fail "re-saving alpha should keep the rotated tokens"
+  # add: a fresh login of an account already saved replaces that profile's
+  # tokens (the login invalidated its old refresh token).
+  create_profile_fixture "$home_dir" "gamma" "gamma@example.com" "acct_gamma" "token_gamma"
+  cat > "$stub_dir/codex" <<'SCRIPT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "login" && "${2:-}" != "status" ]]; then
+  printf '{"tokens":{"access_token":"a3","refresh_token":"rt_fresh","account_id":"acct_gamma"}}\n' > "$CODEX_HOME/auth.json"
+fi
+exit 0
+SCRIPT
+  chmod +x "$stub_dir/codex"
+  output=$(PATH="$stub_dir:$PATH" NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" \
+    /bin/bash "$ROOT_DIR/bin/codex-auth" add delta 2>&1) || fail "add of a saved account should succeed: $output"
+  assert_contains "$output" "already saved as 'gamma'"
+  [[ ! -e "$home_dir/accounts/profiles/delta" ]] || fail "add must not create a second name for gamma's login"
+  grep -q rt_fresh "$home_dir/accounts/profiles/gamma/auth.json" || fail "add should save the fresh login to gamma"
+  grep -q rt_rotated "$home_dir/accounts/profiles/alpha/auth.json" || fail "add should keep alpha's tokens"
+  [[ ! -e "$home_dir/accounts/auth.json.pre-add" ]] || fail "add must not leave the stash behind"
+  # A leftover meta.json without auth.json holds no login and blocks nothing.
+  mkdir -p "$home_dir/accounts/profiles/stale"
+  cp "$home_dir/accounts/profiles/gamma/meta.json" "$home_dir/accounts/profiles/stale/meta.json"
+  CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save gamma >/dev/null 2>&1 || fail "a meta-only directory must not block saving gamma"
+}
+
 test_cron_implementation_avoids_nonportable_bash_and_date_flags() {
   local script
   script=$(cat "$ROOT_DIR/bin/codex-auth")
@@ -1680,8 +1723,8 @@ test_python_helpers_ignore_modules_in_the_working_directory() {
   assert_contains "$output" "alpha@example.com"
   output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" /bin/bash "$ROOT_DIR/bin/codex-auth" current 2>&1) || fail "current failed next to planted modules: $output"
   assert_contains "$output" "* alpha | alpha@example.com"
-  output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save beta 2>&1) || fail "save failed next to planted modules: $output"
-  python3 -I -S -c 'import json, sys; assert json.load(open(sys.argv[1]))["accountId"] == "acct_alpha"' "$home_dir/accounts/profiles/beta/meta.json" || fail "save next to planted modules wrote no valid meta.json"
+  output=$(cd "$evil_dir" && NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/usage" /bin/bash "$ROOT_DIR/bin/codex-auth" save alpha 2>&1) || fail "save failed next to planted modules: $output"
+  python3 -I -S -c 'import json, sys; assert json.load(open(sys.argv[1]))["accountId"] == "acct_alpha"' "$home_dir/accounts/profiles/alpha/meta.json" || fail "save next to planted modules wrote no valid meta.json"
   [[ ! -e "$marker" ]] || fail "a planted module in the working directory ran: $(tr '\n' ' ' < "$marker")"
   # -S: a .pth startup hook in the interpreter's own site-packages (here a
   # venv put first on PATH) must not run either.
@@ -2486,6 +2529,7 @@ main() {
   test_add_device_auth_passes_flag_to_codex_login
   test_add_failure_suggests_device_auth
   test_add_stashes_live_auth_before_codex_login
+  test_one_login_cannot_be_saved_under_two_names
   test_cron_implementation_avoids_nonportable_bash_and_date_flags
   test_list_skips_session_stats_by_default_and_with_stats_opts_in
   test_refresh_with_stats_flag_includes_session_footer

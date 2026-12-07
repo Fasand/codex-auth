@@ -3,3 +3,4 @@
 0.12.0	'codex-auth list' and 'refresh' now show the usage resets each account has left and when the next one expires.
 0.13.0	New 'codex-auth reset <name> --yes' redeems one usage reset (the soonest-expiring) for that account without switching to it; run it only when the profile shows 'usable now'.
 0.13.2	Security fix: codex-auth no longer runs Python files from the directory you start it in; update now if you use it inside repositories you did not write.
+0.13.5	One login now lives under one profile name: save refuses a second name, and add of an already saved account updates that profile. If 'codex-auth list' shows one account twice, remove the extra name with 'codex-auth remove <name>'.

@@ -2,6 +2,10 @@
 
 Newest releases go at the top.
 
+## 0.13.5 - 2026-12-04
+
+- One login now lives under one profile name. Two names for one login shared one single-use refresh token, so `refresh-tokens --all` and scheduled rotation spent it twice and left one profile needing a re-login. `save` refuses a login another profile already holds; `add` of an account that is already saved puts the fresh login into that profile.
+
 ## 0.13.4 - 2026-11-29
 
 - Profiles whose names start with a dot (such as `.work`) now show up in `list`, `refresh-tokens --all`, scheduled touches and shell completion. The names `.` and `..` are refused; if the live login is still a profile saved under one of them, `switch`, `add` and `touch` ask you to `save` it under a new name first.
