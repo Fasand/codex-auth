@@ -188,24 +188,28 @@ on_exit() {
   fi
   [[ $TOUCH_ARMED -eq 0 ]] || touch_restore || true
   if [[ -n "$ADD_INCOMING" ]]; then
-    # Staging may have written only part of the incoming file. Once the stash
-    # has moved back, AUTH_FILE is the default again and must stay put.
+    # Both recovery paths are siblings of auth.json. Never copy on rollback.
     if [[ -f "$AUTH_FILE" && ( -z "$ADD_STASH" || -f "$ADD_STASH" ) ]]; then
-      if ! cp "$AUTH_FILE" "$ADD_INCOMING"; then
+      if ! python3 -I -S -X utf8 - "$AUTH_FILE" "$ADD_INCOMING" <<'PY'
+import os
+import sys
+os.replace(sys.argv[1], sys.argv[2])
+PY
+      then
         note "Could not preserve new login separately; left it at $AUTH_FILE"
         [[ -z "$ADD_STASH" ]] || note "Previous login kept at $ADD_STASH"
         return 1
       fi
-      [[ -n "$ADD_STASH" ]] || rm -f "$AUTH_FILE"
     fi
     if [[ -s "$ADD_INCOMING" ]]; then
+      chmod 600 "$ADD_INCOMING" || note "Could not restrict permissions on $ADD_INCOMING"
       note "New login kept at $ADD_INCOMING"
     else
       rm -f "$ADD_INCOMING"
     fi
   fi
   if [[ -n "$ADD_STASH" && -f "$ADD_STASH" && ( -n "$ADD_INCOMING" || ! -f "$AUTH_FILE" ) ]]; then
-    mv -f "$ADD_STASH" "$AUTH_FILE" || cp "$ADD_STASH" "$AUTH_FILE" \
+    mv -f "$ADD_STASH" "$AUTH_FILE" \
       || note "Could not restore previous login; kept at $ADD_STASH"
   fi
 }
@@ -335,7 +339,7 @@ auth_python() {
   if [[ "$auth_path" == "$HOMES_DIR/$profile_name/auth.json" ]]; then
     expected=$(profile_meta_path "$profile_name")
     scope=home
-  elif [[ -n "$expected" && -L "${expected%/*}/auth.json" ]]; then
+  elif [[ "$scope" == auto && -n "$expected" && -L "${expected%/*}/auth.json" ]]; then
     # Copies checked by add and touch must satisfy the home's identity check too.
     scope=home
   fi
@@ -366,40 +370,73 @@ def jwt_claims(token):
             return {}
     return {}
 
+mismatch = f"Cannot verify the login for '{profile_name}'"
+
+def user_claims(claims):
+    profile = claims.get('https://api.openai.com/profile') or {}
+    auth = claims.get('https://api.openai.com/auth') or {}
+    if not isinstance(profile, dict) or not isinstance(auth, dict):
+        sys.exit(mismatch)
+    user = {}
+    for key, value in (('email', claims.get('email')), ('email', profile.get('email')),
+                       ('subject', claims.get('sub')), ('chatgptUserId', auth.get('chatgpt_user_id'))):
+        if value is None or value == '':
+            continue
+        if not isinstance(value, str) or not value.strip():
+            sys.exit(mismatch)
+        if key == 'email':
+            value = value.lower()
+        if user.setdefault(key, value) != value:
+            sys.exit(mismatch)
+    return user
+
+def matching_keys(left, right):
+    common = left.keys() & right.keys()
+    if any(left[k] != right[k] for k in common):
+        sys.exit(mismatch)
+    return common
+
 id_claims = jwt_claims(id_token)
 access_claims = jwt_claims(access_token)
-email = id_claims.get('email') or access_claims.get('email')
-subject = id_claims.get('sub') or access_claims.get('sub')
+identity = user_claims(id_claims)
+bearer = user_claims(access_claims)
+linked = matching_keys(identity, bearer)
+user = {**identity, **bearer}
 if expected:
-    mismatch = f"Cannot verify the login for '{profile_name}'"
     try:
         meta = json.loads(Path(expected).read_text())
     except (OSError, ValueError):
         sys.exit(mismatch)
     if not isinstance(meta, dict):
         sys.exit(mismatch)
-    account, saved = tokens.get('account_id'), meta.get('accountId')
+    account = tokens.get('account_id')
+    if scope == 'default':
+        previous = meta.get('tokens') or {}
+        saved = previous.get('account_id')
+        if not saved or not account:
+            sys.exit(mismatch)
+        prior = user_claims(jwt_claims(previous.get('id_token')))
+        old_access = user_claims(jwt_claims(previous.get('access_token')))
+        if prior and old_access and not matching_keys(prior, old_access):
+            sys.exit(mismatch)
+        prior.update(old_access)
+    else:
+        saved = meta.get('accountId')
+        prior = {k: meta[k] for k in ('email', 'subject', 'chatgptUserId') if meta.get(k)}
+        if isinstance(prior.get('email'), str):
+            prior['email'] = prior['email'].lower()
     if account and saved and account != saved:
         sys.exit(mismatch)
     # A Team account ID identifies the workspace, not the user.
-    verified = False
-    for key, value in (('email', email), ('subject', subject)):
-        prior = meta.get(key)
-        if not value or not prior:
-            continue
-        if not isinstance(value, str) or not isinstance(prior, str):
-            sys.exit(mismatch)
-        if key == 'email':
-            value, prior = value.lower(), prior.lower()
-        if value != prior:
-            sys.exit(mismatch)
-        verified = True
-    if not verified and (scope == 'home' or not (account and saved)):
+    verified = matching_keys(user, prior)
+    if not verified and (scope != 'auto' or not (account and saved)):
+        sys.exit(mismatch)
+    # A claim-bearing access token must match directly or via the ID token.
+    if bearer and not linked and not verified.intersection(bearer):
         sys.exit(mismatch)
     # A rotation can omit a claim. Don't erase the other identifier from meta.
     if scope == 'home':
-        email = email or meta.get('email')
-        subject = subject or meta.get('subject')
+        user = {**prior, **user}
 PY
     cat
   } | python3 -I -S -X utf8 - "$profile_name" "$auth_path" "$expected" "$scope" "$@"
@@ -419,9 +456,10 @@ def iso_from_epoch(value):
 meta = {
     'profileName': profile_name,
     'savedAt': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-    'email': email,
+    'email': user.get('email'),
     'emailVerified': id_claims.get('email_verified') if id_claims.get('email_verified') is not None else access_claims.get('email_verified'),
-    'subject': subject,
+    'subject': user.get('subject'),
+    'chatgptUserId': user.get('chatgptUserId'),
     'accountId': tokens.get('account_id'),
     'lastRefresh': obj.get('last_refresh'),
     # Backwards-compatible alias: historically this referred to the ID token.
@@ -553,7 +591,7 @@ refresh_usage_python() {
   local include_session=${3:-0}
   local session_json=${4:-}
   local profile_name=${5:-}
-  auth_python "$profile_name" "$auth_path" "${6:-}" auto "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
+  auth_python "$profile_name" "$auth_path" "${6:-}" user "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
 import os
 import urllib.error
 import urllib.request
@@ -1169,13 +1207,13 @@ refresh_usage_for_profile() {
   # Fallback: if the error looks like a token_expired 401 and this is the
   # currently selected profile, retry with the live auth.json.
   if [[ "$output" == *"token_expired"* || "$output" == *"expired"* || "$output" == *"sign in again"* || "$output" == *"signing in again"* ]]; then
-    if ! is_homed "$profile_name" && [[ "$(find_live_profile)" == "$profile_name" ]]; then
+    if ! is_homed "$profile_name" && [[ "$(find_live_profile user)" == "$profile_name" ]]; then
       local live_error_file
       live_error_file=$(mktemp)
       if refresh_usage_python "$AUTH_FILE" "$usage_path" "$include_session" "$session_json" "$profile_name" "$(profile_meta_path "$profile_name")" >/dev/null 2>"$live_error_file"; then
         rm -f "$live_error_file"
         # Success with live token — sync snapshot from live session
-        if [[ "$mode" != list ]] && sync_live_auth_to_profile_snapshot "$profile_name" 2>/dev/null; then
+        if [[ "$mode" != list ]] && sync_live_auth_to_profile_snapshot "$profile_name" user 2>/dev/null; then
           note "snapshot was stale — auto-synced from live Codex session"
         fi
         return 0
@@ -2109,6 +2147,7 @@ home_command() {
   python3 -I -S -X utf8 - "$CODEX_HOME" "$HOMES_DIR" "$dry" "${names[@]}" <<'PY'
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 base, root = (Path(p).absolute() for p in sys.argv[1:3])
@@ -2143,6 +2182,21 @@ for name in dict.fromkeys(sys.argv[4:]):
         sys.exit(f"codex-auth: sessions must be isolated in {home}")
     plans.append((src, dst, links))
 
+# Bind mounts can share st_dev but reject hard links. Probe every pair with
+# an empty file before publishing any login.
+if not dry:
+    root.mkdir(mode=0o700, exist_ok=True)
+    for src, dst, _ in plans:
+        dst.parent.mkdir(mode=0o700, exist_ok=True)
+        if not src.is_symlink():
+            with tempfile.NamedTemporaryFile(dir=src.parent) as probe:
+                target = dst.with_name(Path(probe.name).name)
+                try:
+                    os.link(probe.name, target)
+                except OSError as exc:
+                    sys.exit(f"codex-auth: cannot hard-link into {dst.parent}: {exc}")
+                target.unlink()
+
 for src, dst, links in plans:
     home = dst.parent
     moving = not src.is_symlink()
@@ -2151,8 +2205,6 @@ for src, dst, links in plans:
         for link in links:
             print(f'  Link {link} -> {base / link.name}')
         continue
-    root.mkdir(mode=0o700, exist_ok=True)
-    home.mkdir(mode=0o700, exist_ok=True)
     for link in links:
         link.symlink_to(base / link.name)
     if moving:
@@ -2491,27 +2543,29 @@ add_profile() {
   # previously working profile gets its refresh token invalidated. With no
   # auth.json present there is nothing to revoke.
   refuse_legacy_marker
-  local stash="" outgoing="" requested_home=0
-  is_homed "$profile_name" && requested_home=1
+  local stash="" outgoing="" requested_home=0 scope=auto
+  if is_homed "$profile_name"; then
+    requested_home=1
+    scope=user
+  fi
   if [[ -f "$AUTH_FILE" ]]; then
     # The live tokens may have rotated since the snapshot was written: save the
     # newest chain to the profile it belongs to (by identity) before codex
     # login replaces auth.json.
-    outgoing=$(find_live_profile || true)
+    outgoing=$(find_live_profile "$scope" || true)
     if [[ -n "$outgoing" ]]; then
       local sync_status=0
-      sync_live_auth_to_profile_snapshot "$outgoing" 2>/dev/null || sync_status=$?
+      sync_live_auth_to_profile_snapshot "$outgoing" "$scope" 2>/dev/null || sync_status=$?
       [[ $sync_status -ne 2 ]] || die "Could not save the live auth.json to '$outgoing'; not starting login"
     fi
     # Stable path (not mktemp): survives interrupts, and on_exit puts it back
     # if codex login is cancelled or killed so the live tokens are never
     # lost — this may be the only copy when the auth matched no profile.
-    stash="$ACCOUNTS_DIR/auth.json.pre-add"
-    cp "$AUTH_FILE" "$stash" || die "Could not stash $AUTH_FILE before login"
-    chmod 600 "$stash" 2>/dev/null || true
-    # Armed before the unlink, so an interrupt in between still restores it.
+    stash="$AUTH_FILE.pre-add"
+    [[ ! -e "$stash" && ! -L "$stash" ]] || die "Previous login still at $stash; not starting login"
     ADD_STASH=$stash
-    rm -f "$AUTH_FILE"
+    mv "$AUTH_FILE" "$stash" || die "Could not stash $AUTH_FILE before login"
+    chmod 600 "$stash"
     if [[ -n "$outgoing" ]]; then
       note "Stashed current auth (profile '$outgoing') before login"
     else
@@ -2520,8 +2574,8 @@ add_profile() {
   fi
 
   # Even a new name can resolve to a home after login.
-  ADD_INCOMING=$(mktemp "$ACCOUNTS_DIR/auth.json.unmatched.XXXXXX") \
-    || die "Could not reserve space for the incoming login; not starting login"
+  ADD_INCOMING=$(mktemp "$AUTH_FILE.unmatched.XXXXXX") \
+    || die "Could not stage the incoming login; not starting login"
   local -a login_args=(login)
   if [[ "$device_auth" == "1" ]]; then
     login_args+=(--device-auth)
@@ -2550,17 +2604,27 @@ add_profile() {
     profile_name=$other
   fi
   if (( requested_home )) || is_homed "$profile_name"; then
-    # Restore the default before even resolving the destination: either
-    # validation or installation can fail, and the next add reuses the stash.
     local home_auth meta incoming="$ADD_INCOMING"
     mv -f "$AUTH_FILE" "$incoming" || die "Could not stage new login for '$profile_name'"
-    [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
     chmod 600 "$incoming"
+    meta=$(profile_meta_path "$profile_name")
+    if ! is_homed "$profile_name" || ! live_auth_matches_profile "$incoming" "$meta" home; then
+      # Signing in to the default again invalidates its stashed chain.
+      if [[ -n "$stash" ]] && live_auth_matches_profile "$incoming" "$stash" default; then
+        mv -f "$incoming" "$AUTH_FILE"
+        ADD_INCOMING=""
+        rm -f "$stash"
+        ADD_STASH=""
+        if [[ -n "$outgoing" ]] && ! sync_live_auth_to_profile_snapshot "$outgoing" user; then
+          die "Default login renewed but could not sync '$outgoing'; home unchanged"
+        fi
+        die "Login does not match '$profile_name'; home unchanged, renewed default login kept active"
+      fi
+      die "Login does not match '$profile_name'; home unchanged"
+    fi
+    [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
     ADD_INCOMING=""
     ADD_STASH=""
-    meta=$(profile_meta_path "$profile_name")
-    is_homed "$profile_name" && live_auth_matches_profile "$incoming" "$meta" home \
-      || die "Login does not match '$profile_name'; home unchanged, new login kept at $incoming"
     if ! home_auth=$(profile_auth_path "$profile_name") || [[ -d "$home_auth" ]] || ! mv -f "$incoming" "$home_auth"; then
       die "Could not update home for '$profile_name'; new login kept at $incoming"
     fi
@@ -2794,7 +2858,7 @@ refresh_usage_command() {
     return 0
   fi
 
-  active_name=$(find_live_profile || true)
+  active_name=$(find_live_profile user || true)
   payload_file=$(mktemp)
   for name in "${profiles[@]}"; do
     state=cached
@@ -3039,7 +3103,7 @@ sync_live_auth_to_profile_snapshot() {
     note "live auth.json disappeared — skipped snapshot sync for '$profile_name'"
     return 1
   fi
-  if ! live_auth_matches_profile "$captured" "$meta_path"; then
+  if ! live_auth_matches_profile "$captured" "$meta_path" "${2:-auto}"; then
     rm -f "$captured"
     note "live auth.json does not belong to '$profile_name' — skipped snapshot sync"
     return 1
@@ -3131,7 +3195,7 @@ find_live_profile() {
     # stops the commands that would overwrite its live tokens.
     [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
     is_homed "$name" && continue
-    if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; then
+    if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" "${1:-auto}"; then
       printf '%s\n' "$name"
       return 0
     fi
