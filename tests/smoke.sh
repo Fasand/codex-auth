@@ -135,7 +135,7 @@ create_profile_fixture() {
   local token=${5:-token_$profile_name}
   mkdir -p "$home_dir/accounts/profiles/$profile_name"
   cat > "$home_dir/accounts/profiles/$profile_name/auth.json" <<JSON
-{"tokens":{"access_token":"$token","refresh_token":"rt_$profile_name","account_id":"$account_id"}}
+{"tokens":{"access_token":"$token","refresh_token":"rt_$profile_name","account_id":"$account_id","id_token":"${6:-}"}}
 JSON
   cat > "$home_dir/accounts/profiles/$profile_name/meta.json" <<JSON
 {"profileName":"$profile_name","email":"$email","accountId":"$account_id"}
@@ -444,7 +444,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(401)
         else:
             payload = json.dumps({
-                "id_token": "rotated_id",
+                "id_token": os.environ.get("MOCK_ROTATED_ID", "rotated_id"),
                 "access_token": f"rotated_access_for_{refresh_token}",
                 "refresh_token": f"rotated_{refresh_token}",
             }).encode("utf-8")
@@ -1097,8 +1097,9 @@ setup_home_profiles() {
   cli="$ROOT_DIR/bin/codex-auth"
   profiles="$CODEX_HOME/accounts/profiles"
   homes="$HOME/.codex-homes"
-  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha
-  create_profile_fixture "$CODEX_HOME" beta beta@example.com acct_beta "${1:-token_beta}"
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha token_alpha "$(make_jwt alpha@example.com sub_alpha 1900000000)"
+  beta_id=$(make_jwt beta@example.com sub_beta 1900000000)
+  create_profile_fixture "$CODEX_HOME" beta beta@example.com acct_beta "${1:-token_beta}" "$beta_id"
   cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
   printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
 }
@@ -1148,7 +1149,7 @@ test_home_batch_dry_run_changes_nothing() (
   setup_home_profiles
   local name output
   for name in masked personal encor; do
-    create_profile_fixture "$CODEX_HOME" "$name" "$name@example.invalid" "acct_$name"
+    create_profile_fixture_with_jwts "$CODEX_HOME" "$name" "$name@example.invalid" "acct_$name" 1900000000 1900000000
     cp "$profiles/$name/auth.json" "$HOME/$name.before"
   done
   output=$("$cli" home masked personal encor --dry-run)
@@ -1164,7 +1165,7 @@ test_home_batch_dry_run_changes_nothing() (
 test_home_refuses_to_replace_an_existing_login() (
   setup_home_profiles
   local output
-  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  create_profile_fixture_with_jwts "$CODEX_HOME" gamma gamma@example.com acct_gamma 1900000000 1900000000
   mkdir -p "$homes/gamma"
   cp "$CODEX_HOME/auth.json" "$homes/gamma/auth.json"
   if output=$("$cli" home beta gamma 2>&1); then fail "home overwrote a destination"; fi
@@ -1176,7 +1177,7 @@ test_home_refuses_to_replace_an_existing_login() (
 test_home_preflights_destination_directories() (
   setup_home_profiles
   local output
-  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  create_profile_fixture_with_jwts "$CODEX_HOME" gamma gamma@example.com acct_gamma 1900000000 1900000000
   : > "$homes"
   if output=$("$cli" home beta --dry-run 2>&1); then fail "accepted a file as the homes root"; fi
   assert_contains "$output" "not a directory: $homes"
@@ -1221,30 +1222,75 @@ test_home_add_updates_one_login_and_preserves_unmatched_logins() (
   printf '%s\n' '#!/bin/bash' '[[ $1 == login ]] || exit 1' '[[ ${2:-} == status ]] || cp "$HOME/incoming" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
   chmod +x "$CODEX_AUTH_CODEX_BIN"
   cp "$CODEX_HOME/auth.json" "$HOME/default.before"
-  printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"fresh"}}' > "$HOME/incoming"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"fresh","id_token":"%s"}}\n' "$beta_id" > "$HOME/incoming"
   output=$("$cli" add another 2>&1)
   assert_contains "$output" "already saved as 'beta'"
   [[ ! -e "$profiles/another" && -L "$profiles/beta/auth.json" ]] || fail "add duplicated the home login"
   cmp -s "$HOME/incoming" "$auth" || fail "add did not update beta"
   cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "add changed the default login"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt '' sub_beta 1900000000)" > "$HOME/incoming"
+  output=$("$cli" add beta 2>&1) || fail "add rejected a matching subject"
+  cmp -s "$HOME/incoming" "$auth" || fail "add did not renew beta"
+  grep -q 'beta@example.com' "$profiles/beta/meta.json" || fail "renewal lost saved email"
   cp "$auth" "$HOME/beta.before"
-  printf '%s\n' '{"tokens":{"account_id":"acct_other","access_token":"other"}}' > "$HOME/incoming"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt '' sub_other 1900000000)" > "$HOME/incoming"
   if output=$("$cli" add beta 2>&1); then fail "add replaced an unrelated home"; fi
   assert_contains "$output" "Login does not match"
   cmp -s "$HOME/incoming" "$CODEX_HOME/accounts"/auth.json.unmatched.* || fail "lost unmatched login"
   cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "lost default login"
   cmp -s "$HOME/beta.before" "$auth" || fail "lost beta login"
 
+  # A named home must not redirect to another snapshot, even on an exact match.
+  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  cp "$profiles/gamma/auth.json" "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "add redirected a named home to gamma"; fi
+  assert_contains "$output" "Login does not match 'beta'"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost redirected login"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "redirect changed default login"
+  cmp -s "$HOME/beta.before" "$auth" || fail "redirect changed beta"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "redirect changed marker"
+
   # Fail only the final installation, even when the suite runs as root.
   printf '%s\n' '#!/bin/bash' '[[ ${!#} != "$HOME/.codex-homes/beta/auth.json" ]] || exit 1' 'exec /bin/mv "$@"' > "$HOME/mv"
   chmod +x "$HOME/mv"
-  printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"newer"}}' > "$HOME/incoming"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"newer","id_token":"%s"}}\n' "$beta_id" > "$HOME/incoming"
   if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored failed installation"; fi
   assert_contains "$output" "Could not update home"
   cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost login after failed installation"
   cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "failed installation changed default login"
   cmp -s "$HOME/beta.before" "$auth" || fail "failed installation changed beta"
   [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "failed installation changed marker"
+)
+
+test_home_add_rolls_back_staging_failures() (
+  setup_home_profiles
+  local output auth="$homes/beta/auth.json"
+  "$cli" home beta >/dev/null
+  cp "$auth" "$HOME/beta.before"
+  cp "$CODEX_HOME/auth.json" "$HOME/default.before"
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' '[[ ${2:-} == status ]] || { touch "$HOME/started"; cp "$HOME/incoming" "$CODEX_HOME/auth.json"; }' > "$CODEX_AUTH_CODEX_BIN"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$beta_id" > "$HOME/incoming"
+  printf '%s\n' '#!/bin/bash' '[[ $* != *auth.json.unmatched.* ]] || exit 1' 'exec /usr/bin/mktemp "$@"' > "$HOME/mktemp"
+  chmod +x "$CODEX_AUTH_CODEX_BIN" "$HOME/mktemp"
+  if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored allocation failure"; fi
+  [[ ! -e "$HOME/started" ]] || fail "login started before staging was reserved"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "allocation failure changed default"
+
+  mv "$HOME/mktemp" "$HOME/unused"
+  printf '%s\n' '#!/bin/bash' 'if [[ ${!#} == *auth.json.unmatched.* ]]; then echo partial > "${!#}"; exit 1; fi' 'exec /bin/mv "$@"' > "$HOME/mv"
+  chmod +x "$HOME/mv"
+  if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored staging failure"; fi
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "staging failure changed default"
+  cmp -s "$HOME/beta.before" "$auth" || fail "staging failure changed beta"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "staging failure lost incoming login"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "staging failure changed marker"
+
+  # Interrupt after login has written auth.json, before the status check.
+  printf '%s\n' '#!/bin/bash' 'cp "$HOME/incoming" "$CODEX_HOME/auth.json"' 'kill -TERM "$PPID"' > "$CODEX_AUTH_CODEX_BIN"
+  if output=$("$cli" add beta 2>&1); then fail "add ignored interrupted login"; fi
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "interruption changed default"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "interruption lost incoming login"
 )
 
 test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
@@ -1286,6 +1332,7 @@ test_cron_picker_includes_separate_homes() (
 
 test_home_refresh_touch_and_cron_stay_isolated() (
   setup_home_profiles
+  export MOCK_ROTATED_ID="$beta_id"
   start_home_mock separate
   local auth="$homes/beta/auth.json" stub_dir output
   stub_dir=$(make_rotating_touch_codex)
@@ -1362,9 +1409,28 @@ test_list_uses_only_the_homes_own_session_estimates() (
   assert_not_contains "$output" "~99%"
 )
 
+test_home_requires_a_matching_user_claim() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json"
+  "$cli" home beta >/dev/null
+  # Older metadata has email but no subject. A workspace alone is never enough.
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta"}}' > "$auth"
+  if "$cli" env beta >/dev/null 2>&1; then fail "accepted only a workspace ID"; fi
+  printf '%s\n' '{"accountId":"acct_beta","subject":"sub_beta","email":"beta@example.com"}' > "$profiles/beta/meta.json"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%s"}}\n' "$(make_jwt '' sub_beta 1900000000)" > "$auth"
+  "$cli" env beta >/dev/null || fail "rejected matching subject without email"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt beta@example.com sub_other 1900000000)" > "$auth"
+  if "$cli" env beta >/dev/null 2>&1; then fail "email overrode a conflicting subject"; fi
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt other@example.com sub_beta 1900000000)" > "$auth"
+  if "$cli" env beta >/dev/null 2>&1; then fail "subject overrode a conflicting email"; fi
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt BETA@example.com '' 1900000000)" > "$auth"
+  "$cli" env beta >/dev/null || fail "rejected matching email without subject"
+)
+
 test_home_refuses_a_different_login() (
   setup_home_profiles
   local output auth="$homes/beta/auth.json"
+  printf '%s\n' '{"accountId":"acct_beta","subject":"sub_beta"}' > "$profiles/beta/meta.json"
   "$cli" home beta >/dev/null
   cp "$auth" "$HOME/beta.before"
   cp "$profiles/beta/meta.json" "$HOME/meta.before"
@@ -2885,12 +2951,14 @@ main() {
   test_home_rejects_cross_device_dry_run
   test_home_rejects_active_and_duplicate_logins_before_moving_anything
   test_home_add_updates_one_login_and_preserves_unmatched_logins
+  test_home_add_rolls_back_staging_failures
   test_pick_ranks_only_live_headroom_across_snapshots_and_homes
   test_cron_picker_includes_separate_homes
   test_home_refresh_touch_and_cron_stay_isolated
   test_list_and_refresh_distinguish_live_cached_and_failed_homes
   test_list_uses_only_the_homes_own_session_estimates
   test_home_usage_refresh_does_not_fall_back_to_default_login
+  test_home_requires_a_matching_user_claim
   test_home_refuses_a_different_login
   test_home_reset_rechecks_login_after_usage
   test_cron_add_lists_and_deletes_managed_touch_job

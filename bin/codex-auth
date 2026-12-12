@@ -147,6 +147,7 @@ require_cmd() {
 # goes stale, and a `codex exec` started by touch keeps it while it runs.
 AUTH_LOCK_HELD=0
 ADD_STASH=""
+ADD_INCOMING=""
 TOUCH_ARMED=0
 TOUCH_CHILD=""
 acquire_auth_lock() {
@@ -186,8 +187,26 @@ on_exit() {
     TOUCH_CHILD=""
   fi
   [[ $TOUCH_ARMED -eq 0 ]] || touch_restore || true
-  if [[ -n "$ADD_STASH" && -f "$ADD_STASH" && ! -f "$AUTH_FILE" ]]; then
-    cp "$ADD_STASH" "$AUTH_FILE" 2>/dev/null || true
+  if [[ -n "$ADD_INCOMING" ]]; then
+    # Staging may have written only part of the incoming file. Once the stash
+    # has moved back, AUTH_FILE is the default again and must stay put.
+    if [[ -f "$AUTH_FILE" && ( -z "$ADD_STASH" || -f "$ADD_STASH" ) ]]; then
+      if ! cp "$AUTH_FILE" "$ADD_INCOMING"; then
+        note "Could not preserve new login separately; left it at $AUTH_FILE"
+        [[ -z "$ADD_STASH" ]] || note "Previous login kept at $ADD_STASH"
+        return 1
+      fi
+      [[ -n "$ADD_STASH" ]] || rm -f "$AUTH_FILE"
+    fi
+    if [[ -s "$ADD_INCOMING" ]]; then
+      note "New login kept at $ADD_INCOMING"
+    else
+      rm -f "$ADD_INCOMING"
+    fi
+  fi
+  if [[ -n "$ADD_STASH" && -f "$ADD_STASH" && ( -n "$ADD_INCOMING" || ! -f "$AUTH_FILE" ) ]]; then
+    mv -f "$ADD_STASH" "$AUTH_FILE" || cp "$ADD_STASH" "$AUTH_FILE" \
+      || note "Could not restore previous login; kept at $ADD_STASH"
   fi
 }
 
@@ -311,9 +330,14 @@ auth_python() {
   local profile_name=$1
   local auth_path=$2
   local expected=$3
-  shift 3
+  local scope=$4
+  shift 4
   if [[ "$auth_path" == "$HOMES_DIR/$profile_name/auth.json" ]]; then
     expected=$(profile_meta_path "$profile_name")
+    scope=home
+  elif [[ -n "$expected" && -L "${expected%/*}/auth.json" ]]; then
+    # Copies checked by add and touch must satisfy the home's identity check too.
+    scope=home
   fi
   {
     cat <<'PY'
@@ -323,7 +347,7 @@ import json
 import sys
 from pathlib import Path
 
-profile_name, auth_path, expected = sys.argv[1:4]
+profile_name, auth_path, expected, scope = sys.argv[1:5]
 obj = json.loads(Path(auth_path).read_text())
 tokens = obj.get('tokens') or {}
 id_token = tokens.get('id_token') or ''
@@ -344,6 +368,8 @@ def jwt_claims(token):
 
 id_claims = jwt_claims(id_token)
 access_claims = jwt_claims(access_token)
+email = id_claims.get('email') or access_claims.get('email')
+subject = id_claims.get('sub') or access_claims.get('sub')
 if expected:
     mismatch = f"Cannot verify the login for '{profile_name}'"
     try:
@@ -353,21 +379,34 @@ if expected:
     if not isinstance(meta, dict):
         sys.exit(mismatch)
     account, saved = tokens.get('account_id'), meta.get('accountId')
-    email = id_claims.get('email') or access_claims.get('email')
-    saved_email = meta.get('email')
-    # Two logins in the same Team workspace share an account ID.
-    matches = account and account == saved
-    if email and saved_email:
-        matches = email.lower() == saved_email.lower()
-    if not matches or (account and saved and account != saved):
+    if account and saved and account != saved:
         sys.exit(mismatch)
+    # A Team account ID identifies the workspace, not the user.
+    verified = False
+    for key, value in (('email', email), ('subject', subject)):
+        prior = meta.get(key)
+        if not value or not prior:
+            continue
+        if not isinstance(value, str) or not isinstance(prior, str):
+            sys.exit(mismatch)
+        if key == 'email':
+            value, prior = value.lower(), prior.lower()
+        if value != prior:
+            sys.exit(mismatch)
+        verified = True
+    if not verified and (scope == 'home' or not (account and saved)):
+        sys.exit(mismatch)
+    # A rotation can omit a claim. Don't erase the other identifier from meta.
+    if scope == 'home':
+        email = email or meta.get('email')
+        subject = subject or meta.get('subject')
 PY
     cat
-  } | python3 -I -S -X utf8 - "$profile_name" "$auth_path" "$expected" "$@"
+  } | python3 -I -S -X utf8 - "$profile_name" "$auth_path" "$expected" "$scope" "$@"
 }
 
 extract_meta_json() {
-  auth_python "$1" "$2" "" <<'PY'
+  auth_python "$1" "$2" "" auto <<'PY'
 
 def iso_from_epoch(value):
     if value is None:
@@ -380,9 +419,9 @@ def iso_from_epoch(value):
 meta = {
     'profileName': profile_name,
     'savedAt': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-    'email': id_claims.get('email') or access_claims.get('email'),
+    'email': email,
     'emailVerified': id_claims.get('email_verified') if id_claims.get('email_verified') is not None else access_claims.get('email_verified'),
-    'subject': id_claims.get('sub') or access_claims.get('sub'),
+    'subject': subject,
     'accountId': tokens.get('account_id'),
     'lastRefresh': obj.get('last_refresh'),
     # Backwards-compatible alias: historically this referred to the ID token.
@@ -408,15 +447,12 @@ write_meta_file() {
   printf '%s\n' "$meta" > "$meta_path"
 }
 
-# Returns 0 only when the auth.json at $1 verifiably belongs to the same
-# account as the profile meta.json at $2 (account_id match, falling back to
-# email). Unverifiable identity counts as a mismatch, to keep callers from
-# cross-contaminating snapshots.
+# Only legacy snapshots may fall back to matching the account ID alone.
 live_auth_matches_profile() {
   local auth_file=$1
   local meta_path=$2
   [[ -f "$auth_file" && -f "$meta_path" ]] || return 1
-  auth_python "" "$auth_file" "$meta_path" 2>/dev/null <<'PY'
+  auth_python "" "$auth_file" "$meta_path" "${3:-auto}" 2>/dev/null <<'PY'
 PY
 }
 
@@ -517,12 +553,12 @@ refresh_usage_python() {
   local include_session=${3:-0}
   local session_json=${4:-}
   local profile_name=${5:-}
-  auth_python "$profile_name" "$auth_path" "${6:-}" "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
+  auth_python "$profile_name" "$auth_path" "${6:-}" auto "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
 import os
 import urllib.error
 import urllib.request
 
-usage_path, default_url, fallback_url, include_session, session_json, app_version, reset_credits_url = sys.argv[4:]
+usage_path, default_url, fallback_url, include_session, session_json, app_version, reset_credits_url = sys.argv[5:]
 access_token = tokens.get('access_token')
 account_id = tokens.get('account_id')
 if not access_token or not account_id:
@@ -2062,7 +2098,7 @@ home_command() {
   for name in "${names[@]}"; do
     auth=$(profile_auth_path "$name")
     [[ -f "$auth" ]] || die "Unknown profile '$name' or missing auth.json"
-    live_auth_matches_profile "$auth" "$(profile_meta_path "$name")" || die "Cannot verify the login for '$name'; home unchanged"
+    live_auth_matches_profile "$auth" "$(profile_meta_path "$name")" home || die "Cannot verify the login for '$name'; home unchanged"
     if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; }; then
       die "Profile '$name' is active; switch to another snapshot before moving it"
     fi
@@ -2455,7 +2491,8 @@ add_profile() {
   # previously working profile gets its refresh token invalidated. With no
   # auth.json present there is nothing to revoke.
   refuse_legacy_marker
-  local stash="" outgoing=""
+  local stash="" outgoing="" requested_home=0
+  is_homed "$profile_name" && requested_home=1
   if [[ -f "$AUTH_FILE" ]]; then
     # The live tokens may have rotated since the snapshot was written: save the
     # newest chain to the profile it belongs to (by identity) before codex
@@ -2482,6 +2519,9 @@ add_profile() {
     fi
   fi
 
+  # Even a new name can resolve to a home after login.
+  ADD_INCOMING=$(mktemp "$ACCOUNTS_DIR/auth.json.unmatched.XXXXXX") \
+    || die "Could not reserve space for the incoming login; not starting login"
   local -a login_args=(login)
   if [[ "$device_auth" == "1" ]]; then
     login_args+=(--device-auth)
@@ -2496,12 +2536,6 @@ add_profile() {
     "$CODEX_AUTH_CODEX_BIN" login status >/dev/null 2>&1 9>&- || login_ok=0
   fi
   if [[ $login_ok -eq 0 || ! -f "$AUTH_FILE" ]]; then
-    if [[ -n "$stash" ]]; then
-      cp "$stash" "$AUTH_FILE"
-      rm -f "$stash"
-      ADD_STASH=""
-      note "codex login failed — restored previous auth.json"
-    fi
     if [[ "$device_auth" != "1" ]]; then
       note "Browser-based login can fail on headless/remote machines (curling the localhost URL does not work)."
       note "Try the device-code flow instead:  codex-auth add $profile_name --device-auth"
@@ -2511,21 +2545,21 @@ add_profile() {
   # A fresh login invalidates the account's earlier refresh token, so it
   # replaces the profile that already holds this account (SP-2644).
   local other
-  if other=$(login_saved_as_other "$profile_name"); then
+  if (( ! requested_home )) && other=$(login_saved_as_other "$profile_name"); then
     note "This login is already saved as '$other'; saving the fresh login there instead of as '$profile_name'"
     profile_name=$other
   fi
-  if is_homed "$profile_name"; then
+  if (( requested_home )) || is_homed "$profile_name"; then
     # Restore the default before even resolving the destination: either
     # validation or installation can fail, and the next add reuses the stash.
-    local home_auth meta incoming
-    incoming=$(mktemp "$ACCOUNTS_DIR/auth.json.unmatched.XXXXXX")
-    mv -f "$AUTH_FILE" "$incoming"
+    local home_auth meta incoming="$ADD_INCOMING"
+    mv -f "$AUTH_FILE" "$incoming" || die "Could not stage new login for '$profile_name'"
     [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
-    ADD_STASH=""
     chmod 600 "$incoming"
+    ADD_INCOMING=""
+    ADD_STASH=""
     meta=$(profile_meta_path "$profile_name")
-    live_auth_matches_profile "$incoming" "$meta" \
+    is_homed "$profile_name" && live_auth_matches_profile "$incoming" "$meta" home \
       || die "Login does not match '$profile_name'; home unchanged, new login kept at $incoming"
     if ! home_auth=$(profile_auth_path "$profile_name") || [[ -d "$home_auth" ]] || ! mv -f "$incoming" "$home_auth"; then
       die "Could not update home for '$profile_name'; new login kept at $incoming"
@@ -2535,6 +2569,8 @@ add_profile() {
     note "Updated home for '$profile_name'"
     return 0
   fi
+  rm -f "$ADD_INCOMING"
+  ADD_INCOMING=""
   save_profile "$profile_name"
   # Only discard the stash once the new profile is safely saved.
   [[ -z "$stash" ]] || rm -f "$stash"
@@ -2582,12 +2618,12 @@ PY
   local before_figures auth_path
   before_figures=$(usage_used_percents "$usage_path")
   auth_path=$(profile_auth_path "$profile_name")
-  auth_python "$profile_name" "$auth_path" "" "${CODEX_AUTH_RESET_CREDITS_URL:-$DEFAULT_RESET_CREDITS_URL}" "$APP_VERSION" <<'PY'
+  auth_python "$profile_name" "$auth_path" "" auto "${CODEX_AUTH_RESET_CREDITS_URL:-$DEFAULT_RESET_CREDITS_URL}" "$APP_VERSION" <<'PY'
 import urllib.error
 import urllib.request
 import uuid
 
-list_url, app_version = sys.argv[4:]
+list_url, app_version = sys.argv[5:]
 name = profile_name
 headers = {
     'Authorization': f"Bearer {tokens.get('access_token') or ''}",
@@ -2795,8 +2831,8 @@ token_status_payload_json() {
   local auth_path=$2
   local use_utc=${3:-0}
   local active_name=${4:-}
-  auth_python "$profile_name" "$auth_path" "" "$use_utc" "$active_name" <<'PY'
-use_utc, active_name = sys.argv[4:]
+  auth_python "$profile_name" "$auth_path" "" auto "$use_utc" "$active_name" <<'PY'
+use_utc, active_name = sys.argv[5:]
 use_utc = use_utc == '1'
 local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
@@ -3117,7 +3153,7 @@ refresh_tokens_python() {
   local snapshot_path=${4:-}
   # $5: that profile's meta.json; the refresh refuses auth from another account.
   local expect_meta=${5:-}
-  auth_python "$profile_name" "$auth_path" "$expect_meta" "$mode" \
+  auth_python "$profile_name" "$auth_path" "$expect_meta" auto "$mode" \
     "${CODEX_AUTH_TOKEN_URL:-$DEFAULT_TOKEN_URL}" \
     "${CODEX_AUTH_OAUTH_CLIENT_ID:-$DEFAULT_OAUTH_CLIENT_ID}" \
     "$DEFAULT_REFRESH_TOKENS_MIN_VALID_SECONDS" "$snapshot_path" <<'PY'
@@ -3125,7 +3161,7 @@ import os
 import urllib.error
 import urllib.request
 
-mode, token_url, client_id, min_valid, snapshot_path = sys.argv[4:]
+mode, token_url, client_id, min_valid, snapshot_path = sys.argv[5:]
 path = Path(auth_path)
 if not isinstance(tokens, dict) or not tokens.get('refresh_token'):
     raise SystemExit(f"No refresh token in {auth_path}")
