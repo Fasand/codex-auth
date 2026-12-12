@@ -1374,10 +1374,13 @@ test_home_add_rolls_back_staging_failures() (
   cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "interruption changed default"
   cmp -s "$HOME/incoming" "${output##*kept at }" || fail "interruption lost incoming login"
 
+  # A byte-matched legacy snapshot may only have workspace metadata.
+  printf '{"accountId":"acct_alpha"}\n' > "$profiles/alpha/meta.json"
   sed 's/rt_alpha/renewed/' "$HOME/default.before" > "$HOME/incoming"
   if output=$("$cli" add beta 2>&1); then fail "interrupted renewal reported success"; fi
   cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "interruption restored a spent default"
   cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "interruption left alpha stale"
+  grep -q sub_alpha "$profiles/alpha/meta.json" || fail "renewal did not rebuild legacy metadata"
   cmp -s "$HOME/beta.before" "$auth" || fail "interruption replaced beta"
   [[ ! -e "$CODEX_HOME/auth.json.pre-add" ]] || fail "left a spent stash"
 
@@ -1395,6 +1398,16 @@ test_home_add_rolls_back_staging_failures() (
   if output=$("$cli" add beta 2>&1); then fail "accepted conflicting ID"; fi
   cmp -s "$HOME/incoming" "${output##*kept at }" || fail "matching bearer masked a conflicting ID"
   cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "conflicting ID replaced default"
+
+  # The new bearer shares only email with the new ID. The ID must also match the old subject.
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%snew"}}\n' "$id" "$id" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "accepted partial bridge"; fi
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "email alone replaced the stashed bearer"
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%snew","refresh_token":"linked"}}\n' "$(make_jwt alpha@example.com sub_alpha 1900000000)" "$id" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "interrupted linked renewal reported success"; fi
+  cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "linked renewal restored a spent default"
+  cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "linked renewal left alpha stale"
+  cmp -s "$HOME/beta.before" "$auth" || fail "linked renewal replaced beta"
 )
 
 test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
@@ -1464,25 +1477,38 @@ test_home_refresh_preserves_unverified_rotations() (
   "$cli" home beta >/dev/null
   cp "$auth" "$HOME/before"
   cp "$profiles/beta/meta.json" "$HOME/meta.before"
-  export MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS=opaque
+  export MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS=opaque MOCK_REQUEST_LOG="$HOME/requests"
   start_home_mock
-  for attempt in 1 2; do
+  for attempt in beta replacement; do
+    sed "s/rt_beta/rt_$attempt/" "$HOME/before" > "$auth"
+    cp "$auth" "$HOME/installed"
+    : > "$MOCK_REQUEST_LOG"
     if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "installed unverifiable bearer"; fi
-    cmp -s "$HOME/before" "$auth" || fail "invalid rotation replaced home login"
-    cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "invalid rotation changed metadata"
     assert_contains "$output" "Cannot verify the login"
     assert_contains "$output" "$auth.rotated."
-    assert_not_contains "$output" "rotated_rt_beta"
+    [[ "$output" != *"rt_$attempt"* ]] || fail "rejection exposed a token"
+    if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "accepted spent token"; fi
+    assert_contains "$output" "already spent"
+    [[ "$output" != *"rt_$attempt"* ]] || fail "retry exposed a token"
+    [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "retried a spent refresh token"
+    cmp -s "$HOME/installed" "$auth" || fail "invalid rotation replaced home login"
+    cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "invalid rotation changed metadata"
   done
   python3 -I -S - "$auth" <<'PY'
-import json, stat, sys
+import hashlib, json, stat, sys
 from pathlib import Path
 files = list(Path(sys.argv[1]).parent.glob('auth.json.rotated.*'))
 assert len(files) == 2
+expected = {'rotated_rt_beta', 'rotated_rt_replacement'}
 for path in files:
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     tokens = json.loads(path.read_text())['tokens']
-    assert tokens['access_token'] == 'opaque' and tokens['refresh_token'] == 'rotated_rt_beta'
+    assert tokens['access_token'] == 'opaque' and tokens['refresh_token'] in expected
+    expected.remove(tokens['refresh_token'])
+    marker = path.with_name('.spent.' + path.name)
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    spent = tokens['refresh_token'].removeprefix('rotated_')
+    assert marker.read_bytes() == hashlib.sha256(spent.encode()).digest()
 PY
 )
 

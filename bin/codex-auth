@@ -211,11 +211,11 @@ PY
           note "Could not activate renewed default login; kept at $ADD_INCOMING"
           return 1
         fi
-        rm -f "$ADD_STASH" || note "Could not remove spent stash at $ADD_STASH"
         note "Kept renewed default login active"
-        if [[ -n "$ADD_OUTGOING" ]] && ! sync_live_auth_to_profile_snapshot "$ADD_OUTGOING" user; then
+        if [[ -n "$ADD_OUTGOING" ]] && ! sync_live_auth_to_profile_snapshot "$ADD_OUTGOING" user "$ADD_STASH"; then
           note "Default login renewed but could not sync '$ADD_OUTGOING'"
         fi
+        rm -f "$ADD_STASH" || note "Could not remove spent stash at $ADD_STASH"
         return 0
       fi
       note "New login kept at $ADD_INCOMING"
@@ -439,9 +439,11 @@ def checked_claims(tokens):
     if scope == 'default':
         prior = user_claims(jwt_claims(previous.get('id_token')))
         old_access = user_claims(jwt_claims(previous.get('access_token')))
-        # Disjoint stashed claims need a direct match between the two bearers.
+        # A linked incoming pair can bridge disjoint stashed claims.
         if prior and old_access and not matching_keys(prior, old_access):
-            if not matching_keys(old_access, bearer):
+            if not matching_keys(old_access, bearer) and not (
+                linked and matching_keys(user, prior) and matching_keys(user, old_access)
+            ):
                 sys.exit(mismatch)
         prior.update(old_access)
     else:
@@ -3119,8 +3121,12 @@ sync_live_auth_to_profile_snapshot() {
   # and check the identity on that copy, so what lands in the snapshot is
   # exactly what was checked (SP-2629).
   # Returns 1 when the live file is not this account's, 2 when saving failed.
-  # Without meta.json there is no identity to check against: never save blind.
-  if [[ ! -f "$meta_path" ]]; then
+  # A byte-matched stash identifies the snapshot even if legacy metadata cannot.
+  local expected="$meta_path" scope=${2:-auto}
+  if [[ -n "${3:-}" ]] && cmp -s "$3" "$auth_path"; then
+    expected=$3
+    scope=default
+  elif [[ ! -f "$meta_path" ]]; then
     note "'$profile_name' has no meta.json — skipped snapshot sync"
     return 1
   fi
@@ -3135,7 +3141,7 @@ sync_live_auth_to_profile_snapshot() {
     note "live auth.json disappeared — skipped snapshot sync for '$profile_name'"
     return 1
   fi
-  if ! live_auth_matches_profile "$captured" "$meta_path" "${2:-auto}"; then
+  if ! live_auth_matches_profile "$captured" "$expected" "$scope"; then
     rm -f "$captured"
     note "live auth.json does not belong to '$profile_name' — skipped snapshot sync"
     return 1
@@ -3282,6 +3288,14 @@ def parse_now(value):
     return parsed
 
 
+original_refresh_token = tokens['refresh_token']
+if scope == 'home':
+    import hashlib
+    fingerprint = hashlib.sha256(original_refresh_token.encode()).digest()
+    for marker in path.parent.glob('.spent.' + path.name + '.rotated.*'):
+        if marker.read_bytes() == fingerprint:
+            raise SystemExit(f"Refresh token for '{profile_name}' already spent; home unchanged")
+
 now = parse_now(os.environ.get('CODEX_AUTH_NOW')) or dt.datetime.now(dt.timezone.utc)
 now_epoch = int(now.timestamp())
 
@@ -3292,7 +3306,6 @@ if mode != 'force' and access_exp is not None:
         print(json.dumps({'status': 'fresh', 'valid_seconds': valid_seconds}))
         raise SystemExit(0)
 
-original_refresh_token = tokens['refresh_token']
 original_account_id = tokens.get('account_id')
 body = json.dumps({
     'client_id': client_id,
@@ -3339,6 +3352,10 @@ if scope == 'home':
         import tempfile
         with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix=path.name + '.rotated.', delete=False) as recovery:
             json.dump(obj, recovery, indent=2)
+        marker = path.parent / ('.spent.' + Path(recovery.name).name)
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(fingerprint)
         raise SystemExit(f"{exc} — home unchanged; rotated tokens saved to {recovery.name}")
 
 
