@@ -386,6 +386,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 },
             },
         }
+        if token == "pick_pro":
+            body["plan_type"] = "pro"
+            body["rate_limit"]["primary_window"]["used_percent"] = 5
+            body["rate_limit"]["secondary_window"]["used_percent"] = 80
+        elif token == "pick_spent":
+            body["rate_limit"]["primary_window"]["used_percent"] = 0
+            body["rate_limit"]["secondary_window"]["used_percent"] = 100
         payload = json.dumps(body).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -853,6 +860,9 @@ make_rotating_touch_codex() {
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "exec" ]]; then
+  if [[ -n "${TOUCH_HOME_LOG:-}" ]]; then
+    printf '%s\n' "$CODEX_HOME" >> "$TOUCH_HOME_LOG"
+  fi
   python3 -I -S - "$CODEX_HOME/auth.json" <<'PY'
 import json
 import sys
@@ -1069,6 +1079,124 @@ JSON
   assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_live"
   assert_contains "$(cat "$home_dir/auth.json")" "acct_beta"
 }
+
+# Each home test runs in a subshell: the destination uses HOME, not CODEX_HOME.
+setup_home_profiles() {
+  HOME=$(mktemp -d "${TMPDIR:-/tmp}/profile homes.XXXXXX")
+  export HOME CODEX_HOME="$HOME/custom" NO_COLOR=1
+  cli="$ROOT_DIR/bin/codex-auth"
+  profiles="$CODEX_HOME/accounts/profiles"
+  homes="$HOME/.codex-homes"
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha
+  create_profile_fixture "$CODEX_HOME" beta beta@example.com acct_beta "${1:-token_beta}"
+  cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+  printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
+}
+
+start_home_mock() {
+  server_pid=$(start_mock_usage_server "$HOME/port" "${1:-}")
+  trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+  wait_for_file "$HOME/port" || fail "mock usage server did not start"
+  local base_url="http://127.0.0.1:$(cat "$HOME/port")"
+  export CODEX_AUTH_USAGE_URL="$base_url/usage" CODEX_AUTH_TOKEN_URL="$base_url/oauth/token"
+}
+
+test_home_dry_run_env_idempotency_and_switch() (
+  setup_home_profiles
+  local src="$profiles/beta/auth.json" dst="$homes/beta/auth.json" output entry
+  cp "$src" "$HOME/before"
+  mkdir "$CODEX_HOME/sessions"
+  output=$("$cli" home beta --dry-run)
+  assert_contains "$output" "Dry run: Move $src -> $dst"
+  [[ ! -e "$homes" && ! -L "$src" && ! -e "$CODEX_HOME/accounts/auth.lock" ]] || fail "dry run changed the filesystem"
+  cmp -s "$HOME/before" "$src" || fail "dry run changed the snapshot"
+  if output=$("$cli" env beta 2>&1); then fail "env accepted an unmoved profile"; fi
+  assert_contains "$output" "has no home"
+
+  "$cli" home beta >/dev/null
+  [[ "$(readlink "$src")" == "$dst" && ! -L "$dst" ]] || fail "expected a link to the home, not a second snapshot"
+  cmp -s "$HOME/before" "$dst" || fail "migration changed the snapshot"
+  for entry in config.toml AGENTS.md skills prompts rules hooks.json; do
+    [[ "$(readlink "$homes/beta/$entry")" == "$CODEX_HOME/$entry" ]] || fail "wrong shared link: $entry"
+  done
+  [[ ! -L "$homes/beta/sessions" ]] || fail "home must not share sessions"
+  [[ "$("$cli" env beta)" == "CODEX_HOME='$homes/beta'" ]] || fail "env must print just the quoted assignment"
+  mkdir -p "$homes/beta/sessions"
+  : > "$homes/beta/sessions/local"
+  output=$("$cli" home beta)
+  assert_contains "$output" "Already homed"
+  [[ -f "$homes/beta/sessions/local" && -L "$src" ]] || fail "repeat migration disturbed the home"
+
+  if output=$("$cli" switch beta 2>&1); then fail "switch accepted a homed profile"; fi
+  assert_contains "$output" "codex-auth env beta"
+  cmp -s "$HOME/before" "$dst" || fail "repeat migration or switch changed the home"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "switch replaced active auth"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "switch changed the marker"
+)
+
+test_home_rejects_active_and_duplicate_logins_before_moving_anything() (
+  setup_home_profiles
+  local output
+  # Different bytes, same login. Neither refusal may partially migrate beta.
+  printf '%s\n' '{"tokens":{"account_id":"acct_alpha","access_token":"rotated"}}' > "$CODEX_HOME/auth.json"
+  if output=$("$cli" home beta alpha 2>&1); then fail "home accepted the active login"; fi
+  assert_contains "$output" "'alpha' is active"
+  create_profile_fixture "$CODEX_HOME" other beta@example.com acct_beta
+  if output=$("$cli" home beta 2>&1); then fail "home accepted a duplicate login"; fi
+  assert_contains "$output" "also saved as 'other'"
+  [[ ! -e "$homes" && ! -L "$profiles/beta/auth.json" ]] || fail "refused migration moved a profile"
+)
+
+test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
+  setup_home_profiles pick_pro
+  start_home_mock token_stale
+  "$cli" home beta >/dev/null
+  create_profile_fixture "$CODEX_HOME" spent spent@example.com acct_spent pick_spent
+  create_profile_fixture "$CODEX_HOME" stale stale@example.com acct_stale
+  printf '%s\n' '{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":0},"secondary_window":{"used_percent":0}}}' > "$profiles/stale/usage.json"
+  [[ "$("$cli" pick)" == beta ]] || fail "default pick should choose the best live 5h window"
+  [[ "$("$cli" pick --need weekly)" == alpha ]] || fail "weekly pick used the wrong window"
+  [[ "$("$cli" pick --plan plus --need 5h)" == alpha ]] || fail "plus pick accepted spent or stale usage"
+  [[ "$("$cli" pick --need weekly --plan pro)" == beta ]] || fail "pro pick missed a home"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "pick switched profiles"
+)
+
+test_home_refresh_touch_and_cron_stay_isolated() (
+  setup_home_profiles
+  start_home_mock separate
+  local auth="$homes/beta/auth.json" stub_dir output
+  stub_dir=$(make_rotating_touch_codex)
+  export CODEX_AUTH_CODEX_BIN="$stub_dir/codex" TOUCH_HOME_LOG="$HOME/exec-home"
+  "$cli" home beta >/dev/null
+  # Even a later login to the same account has its own independent chain.
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta","refresh_token":"rt_separate","access_token":"separate"}}' > "$CODEX_HOME/auth.json"
+  cp "$CODEX_HOME/auth.json" "$HOME/before"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "home refresh failed"
+  grep -q rotated_rt_beta "$auth" || fail "refresh did not rotate the home chain"
+  "$cli" touch beta >/dev/null 2>&1 || fail "home touch failed"
+  grep -q rt_touched_acct_beta "$auth" || fail "touch did not write to the home"
+  output=$("$cli" cron run home-test beta 2>&1) || fail "home cron run failed: $output"
+  grep -q rotated_rt_touched_acct_beta "$auth" || fail "cron did not rotate the touched chain"
+  grep -q '"source": "live"' "$profiles/beta/usage.json" || fail "cron did not record mock usage"
+  [[ "$(cat "$TOUCH_HOME_LOG")" == "$homes/beta" ]] || fail "expected exactly one exec in beta's home"
+  [[ "$(readlink "$profiles/beta/auth.json")" == "$auth" ]] || fail "rotation replaced the home link"
+  cmp -s "$HOME/before" "$CODEX_HOME/auth.json" || fail "home operation changed default auth"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "home operation changed the marker"
+)
+
+test_home_usage_refresh_does_not_fall_back_to_default_login() (
+  setup_home_profiles
+  start_home_mock token_beta
+  local output
+  "$cli" home beta >/dev/null
+  # A stale marker and a separate, working login must not mask a failed home.
+  printf 'beta\n' > "$CODEX_HOME/accounts/current_profile"
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"separate"}}' > "$CODEX_HOME/auth.json"
+  if output=$("$cli" refresh beta 2>&1); then fail "refresh used the default login after the home returned 401"; fi
+  assert_contains "$output" "token_expired"
+  [[ -L "$profiles/beta/auth.json" ]] || fail "usage refresh replaced the home link"
+  grep -q token_beta "$homes/beta/auth.json" || fail "usage refresh overwrote the home"
+)
 
 test_cron_add_lists_and_deletes_managed_touch_job() {
   local home_dir stub_codex_dir fake_crontab_dir crontab_file output list_output delete_output crontab_body
@@ -2514,6 +2642,11 @@ main() {
   test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker
   test_switch_never_saves_older_live_tokens_over_a_newer_snapshot
   test_switch_tells_apart_two_logins_in_one_workspace
+  test_home_dry_run_env_idempotency_and_switch
+  test_home_rejects_active_and_duplicate_logins_before_moving_anything
+  test_pick_ranks_only_live_headroom_across_snapshots_and_homes
+  test_home_refresh_touch_and_cron_stay_isolated
+  test_home_usage_refresh_does_not_fall_back_to_default_login
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read
