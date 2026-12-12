@@ -477,7 +477,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 print(self.command, self.path, file=log)
 
 with socket.socket() as refused, socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
-    # Reserve a loopback port without listening, so connect reliably fails.
+    # Keep the mock refusal address separate from any listening server.
     refused.bind(("127.0.0.1", 0))
     refused_url = f"http://127.0.0.1:{refused.getsockname()[1]}/oauth/token"
     with open(port_file + ".refused", "w", encoding="utf-8") as fh:
@@ -1524,9 +1524,35 @@ test_home_refresh_releases_only_unsent_reservations() (
   "$cli" home beta >/dev/null
   export MOCK_ROTATED_ID="$beta_id" MOCK_REQUEST_LOG="$HOME/requests"
   start_home_mock
-  if CODEX_AUTH_TOKEN_URL="$(cat "$HOME/port.refused")" "$cli" refresh-tokens --force beta >/dev/null 2>&1; then
+  # Fail before sending to this address, whether reached directly or via redirect.
+  export REAL_PYTHON=$(command -v python3) MOCK_REFUSED_URL="$(cat "$HOME/port.refused")"
+  cat > "$HOME/python3" <<'SCRIPT'
+#!/bin/bash
+if [[ ${11:-} != "$CODEX_AUTH_TOKEN_URL" ]]; then exec "$REAL_PYTHON" "$@"; fi
+{
+  cat <<'PY'
+import os, socket
+from urllib.parse import urlsplit
+refused = urlsplit(os.environ['MOCK_REFUSED_URL'])
+real_connect = socket.create_connection
+def connect(address, *args, **kwargs):
+    if address == (refused.hostname, refused.port):
+        with open(os.environ['MOCK_REQUEST_LOG'], 'a') as log:
+            print('REFUSED', file=log)
+        raise ConnectionRefusedError()
+    return real_connect(address, *args, **kwargs)
+socket.create_connection = connect
+PY
+  cat
+} | "$REAL_PYTHON" "$@"
+SCRIPT
+  chmod +x "$HOME/python3"
+  export PATH="$HOME:$PATH"
+  if output=$(CODEX_AUTH_TOKEN_URL="$MOCK_REFUSED_URL" "$cli" refresh-tokens --force beta 2>&1); then
     fail "refused connection reported success"
   fi
+  assert_contains "$output" "could not connect; nothing sent"
+  [[ $(cat "$MOCK_REQUEST_LOG") == REFUSED ]] || fail "expected refusal before any POST"
   "$cli" env beta >/dev/null || fail "initial refusal blocked the home"
   "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "initial refusal blocked retry"
   grep -q rotated_rt_beta "$auth" || fail "retry did not rotate the home"
@@ -1538,7 +1564,7 @@ test_home_refresh_releases_only_unsent_reservations() (
   if "$cli" refresh-tokens --force beta >/dev/null 2>&1; then fail "redirect reported success"; fi
   if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "retried after redirect"; fi
   assert_contains "$output" "already spent"
-  [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "expected exactly one POST"
+  [[ $(cat "$MOCK_REQUEST_LOG") == $'POST /oauth/token\nREFUSED' ]] || fail "expected exactly one POST before refusal"
 )
 
 test_home_refresh_preserves_unverified_rotations() (
