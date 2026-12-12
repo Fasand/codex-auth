@@ -369,8 +369,6 @@ from pathlib import Path
 profile_name, auth_path, expected, scope = sys.argv[1:5]
 obj = json.loads(Path(auth_path).read_text())
 tokens = obj.get('tokens') or {}
-id_token = tokens.get('id_token') or ''
-access_token = tokens.get('access_token') or ''
 
 def jwt_claims(token):
     if not isinstance(token, str) or '.' not in token:
@@ -411,12 +409,6 @@ def matching_keys(left, right):
         sys.exit(mismatch)
     return common
 
-id_claims = jwt_claims(id_token)
-access_claims = jwt_claims(access_token)
-identity = user_claims(id_claims)
-bearer = user_claims(access_claims)
-linked = matching_keys(identity, bearer)
-user = {**identity, **bearer}
 if expected:
     try:
         meta = json.loads(Path(expected).read_text())
@@ -430,18 +422,32 @@ if expected:
         saved = previous.get('account_id')
         if not saved or not account:
             sys.exit(mismatch)
-        prior = user_claims(jwt_claims(previous.get('id_token')))
-        old_access = user_claims(jwt_claims(previous.get('access_token')))
-        if prior and old_access and not matching_keys(prior, old_access):
-            sys.exit(mismatch)
-        prior.update(old_access)
     else:
         saved = meta.get('accountId')
+    if account and saved and account != saved:
+        sys.exit(mismatch)
+
+def checked_claims(tokens):
+    id_claims = jwt_claims(tokens.get('id_token'))
+    access_claims = jwt_claims(tokens.get('access_token'))
+    identity = user_claims(id_claims)
+    bearer = user_claims(access_claims)
+    linked = matching_keys(identity, bearer)
+    user = {**identity, **bearer}
+    if not expected:
+        return id_claims, access_claims, user
+    if scope == 'default':
+        prior = user_claims(jwt_claims(previous.get('id_token')))
+        old_access = user_claims(jwt_claims(previous.get('access_token')))
+        # Disjoint stashed claims need a direct match between the two bearers.
+        if prior and old_access and not matching_keys(prior, old_access):
+            if not matching_keys(old_access, bearer):
+                sys.exit(mismatch)
+        prior.update(old_access)
+    else:
         prior = {k: meta[k] for k in ('email', 'subject', 'chatgptUserId') if meta.get(k)}
         if isinstance(prior.get('email'), str):
             prior['email'] = prior['email'].lower()
-    if account and saved and account != saved:
-        sys.exit(mismatch)
     # A Team account ID identifies the workspace, not the user.
     verified = matching_keys(user, prior)
     if not verified and (scope != 'auto' or not (account and saved)):
@@ -454,6 +460,9 @@ if expected:
     # A rotation can omit a claim. Don't erase the other identifier from meta.
     if scope == 'home':
         user = {**prior, **user}
+    return id_claims, access_claims, user
+
+id_claims, access_claims, user = checked_claims(tokens)
 PY
     cat
   } | python3 -I -S -X utf8 - "$profile_name" "$auth_path" "$expected" "$scope" "$@"
@@ -3320,6 +3329,17 @@ for key in ('id_token', 'access_token', 'refresh_token'):
         tokens[key] = value
         changed.append(key)
 obj['last_refresh'] = now.strftime('%Y-%m-%dT%H:%M:%S.%f000Z')
+
+if scope == 'home':
+    try:
+        _, _, candidate = checked_claims(tokens)
+        matching_keys(user, candidate)  # Older metadata may lack the current subject.
+    except SystemExit as exc:
+        # The old refresh token may be spent. Keep each rejected chain private.
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix=path.name + '.rotated.', delete=False) as recovery:
+            json.dump(obj, recovery, indent=2)
+        raise SystemExit(f"{exc} — home unchanged; rotated tokens saved to {recovery.name}")
 
 
 def write_private(target_path, data):

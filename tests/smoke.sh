@@ -445,9 +445,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }).encode("utf-8")
             self.send_response(401)
         else:
+            rotated_access = os.environ.get("MOCK_ROTATED_ID", "") + f"rotated_access_for_{refresh_token}"
             payload = json.dumps({
                 "id_token": os.environ.get("MOCK_ROTATED_ID", "rotated_id"),
-                "access_token": os.environ.get("MOCK_ROTATED_ID", "") + f"rotated_access_for_{refresh_token}",
+                "access_token": os.environ.get("MOCK_ROTATED_ACCESS", rotated_access),
                 "refresh_token": f"rotated_{refresh_token}",
             }).encode("utf-8")
             self.send_response(200)
@@ -1379,6 +1380,21 @@ test_home_add_rolls_back_staging_failures() (
   cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "interruption left alpha stale"
   cmp -s "$HOME/beta.before" "$auth" || fail "interruption replaced beta"
   [[ ! -e "$CODEX_HOME/auth.json.pre-add" ]] || fail "left a spent stash"
+
+  # The ID token has only email; both bearers independently identify alpha by subject.
+  local id bearer
+  id=$(make_jwt alpha@example.com '' 1900000000)
+  bearer=$(make_jwt '' sub_alpha 1900000000)
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%sold","refresh_token":"spent"}}\n' "$id" "$bearer" > "$CODEX_HOME/auth.json"
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%snew","refresh_token":"fresh"}}\n' "$id" "$bearer" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "interrupted bearer renewal reported success"; fi
+  cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "matching bearer restored a spent default"
+  cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "matching bearer left alpha stale"
+
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%sother"}}\n' "$(make_jwt other@example.com '' 1900000000)" "$bearer" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "accepted conflicting ID"; fi
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "matching bearer masked a conflicting ID"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "conflicting ID replaced default"
 )
 
 test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
@@ -1440,6 +1456,34 @@ test_home_refresh_touch_and_cron_stay_isolated() (
   [[ "$(readlink "$profiles/beta/auth.json")" == "$auth" ]] || fail "rotation replaced the home link"
   cmp -s "$HOME/before" "$CODEX_HOME/auth.json" || fail "home operation changed default auth"
   [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "home operation changed the marker"
+)
+
+test_home_refresh_preserves_unverified_rotations() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json" output attempt
+  "$cli" home beta >/dev/null
+  cp "$auth" "$HOME/before"
+  cp "$profiles/beta/meta.json" "$HOME/meta.before"
+  export MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS=opaque
+  start_home_mock
+  for attempt in 1 2; do
+    if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "installed unverifiable bearer"; fi
+    cmp -s "$HOME/before" "$auth" || fail "invalid rotation replaced home login"
+    cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "invalid rotation changed metadata"
+    assert_contains "$output" "Cannot verify the login"
+    assert_contains "$output" "$auth.rotated."
+    assert_not_contains "$output" "rotated_rt_beta"
+  done
+  python3 -I -S - "$auth" <<'PY'
+import json, stat, sys
+from pathlib import Path
+files = list(Path(sys.argv[1]).parent.glob('auth.json.rotated.*'))
+assert len(files) == 2
+for path in files:
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    tokens = json.loads(path.read_text())['tokens']
+    assert tokens['access_token'] == 'opaque' and tokens['refresh_token'] == 'rotated_rt_beta'
+PY
 )
 
 test_list_and_refresh_distinguish_live_cached_and_failed_homes() (
@@ -3087,6 +3131,7 @@ main() {
   test_pick_ranks_only_live_headroom_across_snapshots_and_homes
   test_cron_picker_includes_separate_homes
   test_home_refresh_touch_and_cron_stay_isolated
+  test_home_refresh_preserves_unverified_rotations
   test_list_and_refresh_distinguish_live_cached_and_failed_homes
   test_list_uses_only_the_homes_own_session_estimates
   test_home_usage_refresh_does_not_fall_back_to_default_login
