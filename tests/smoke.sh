@@ -430,11 +430,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             body = {}
         refresh_token = str(body.get("refresh_token") or "")
-        if refresh_token == "rt_empty":
-            payload = json.dumps({}).encode("utf-8")
+        if refresh_token == "rt_interrupted":
+            import hashlib
+            from pathlib import Path
+            home = Path.home() / ".codex-homes/beta"
+            record = home / ("auth.json.rotated." + hashlib.sha256(refresh_token.encode()).hexdigest())
+            if not record.is_file():
+                self.send_error(500, "Missing reservation")
+                return
+        if refresh_token in ("rt_empty", "rt_partial", "rt_interrupted"):
+            payload = b'{"refresh_token":"rotated_rt_partial"}' if refresh_token == "rt_partial" else b'{}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Length", str(len(payload) + (refresh_token == "rt_interrupted")))
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -449,7 +457,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             payload = json.dumps({
                 "id_token": os.environ.get("MOCK_ROTATED_ID", "rotated_id"),
                 "access_token": os.environ.get("MOCK_ROTATED_ACCESS", rotated_access),
-                "refresh_token": f"rotated_{refresh_token}",
+                "refresh_token": "x" * 524288 if refresh_token == "rt_write" else f"rotated_{refresh_token}",
             }).encode("utf-8")
             self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -1328,7 +1336,10 @@ test_home_add_keeps_a_verified_default_renewal() (
   printf '%s\n' '#!/bin/bash' '[[ ${2:-} == status ]] || cp "$HOME/incoming" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
   chmod +x "$CODEX_AUTH_CODEX_BIN"
   printf 'stale\n' > "$marker"
-  sed 's/rt_alpha/renewed/' "$CODEX_HOME/auth.json" > "$HOME/incoming"
+  # A verified renewal wins over its exact stash even when the clock went backwards.
+  sed 's/^{/{"last_refresh":"2026-12-12T10:00:00Z",/' "$CODEX_HOME/auth.json" > "$profiles/alpha/auth.json"
+  cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+  sed 's/rt_alpha/renewed/;s/10:00:00/09:00:00/' "$CODEX_HOME/auth.json" > "$HOME/incoming"
   if output=$("$cli" add beta 2>&1); then fail "reported success for the wrong home"; fi
   assert_contains "$output" "renewed default login"
   cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "restored invalidated default"
@@ -1473,43 +1484,75 @@ test_home_refresh_touch_and_cron_stay_isolated() (
 
 test_home_refresh_preserves_unverified_rotations() (
   setup_home_profiles
-  local auth="$homes/beta/auth.json" output attempt
+  local auth="$homes/beta/auth.json" output attempt command
   "$cli" home beta >/dev/null
   cp "$auth" "$HOME/before"
   cp "$profiles/beta/meta.json" "$HOME/meta.before"
   export MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS=opaque MOCK_REQUEST_LOG="$HOME/requests"
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' 'if [[ $1 == exec ]]; then touch "$HOME/started"; elif [[ ${2:-} != status ]]; then cp "$HOME/incoming" "$CODEX_HOME/auth.json"; fi' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
   start_home_mock
-  for attempt in beta replacement; do
+  for attempt in beta replacement partial interrupted write; do
     sed "s/rt_beta/rt_$attempt/" "$HOME/before" > "$auth"
     cp "$auth" "$HOME/installed"
     : > "$MOCK_REQUEST_LOG"
-    if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "installed unverifiable bearer"; fi
-    assert_contains "$output" "Cannot verify the login"
-    assert_contains "$output" "$auth.rotated."
-    [[ "$output" != *"rt_$attempt"* ]] || fail "rejection exposed a token"
+    # Limit only the client: the large mock response cannot fit in the reserved file.
+    if output=$(ulimit -f 128; "$cli" refresh-tokens --force beta 2>&1); then fail "installed invalid rotation"; fi
+    case "$attempt" in
+      partial) assert_contains "$output" "incomplete replacement" ;;
+      interrupted) assert_contains "$output" "interrupted or unreadable" ;;
+      write) assert_contains "$output" "Cannot save recovery data" ;;
+      *) assert_contains "$output" "Cannot verify the login" ;;
+    esac
+    printf '%s\n' "$output" >> "$HOME/errors"
+    cat "$profiles/beta/usage.json" >> "$HOME/errors"
+    for command in touch env; do
+      if output=$("$cli" "$command" beta 2>&1); then fail "$command accepted spent token"; fi
+      assert_contains "$output" "codex-auth add beta"
+      assert_not_contains "$output" "CODEX_HOME="
+      printf '%s\n' "$output" >> "$HOME/errors"
+    done
+    [[ ! -e "$HOME/started" ]] || fail "touch launched Codex with a spent token"
     if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "accepted spent token"; fi
     assert_contains "$output" "already spent"
-    [[ "$output" != *"rt_$attempt"* ]] || fail "retry exposed a token"
+    printf '%s\n' "$output" >> "$HOME/errors"
     [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "retried a spent refresh token"
     cmp -s "$HOME/installed" "$auth" || fail "invalid rotation replaced home login"
     cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "invalid rotation changed metadata"
   done
-  python3 -I -S - "$auth" <<'PY'
+  python3 -I -S - "$auth" "$HOME/errors" <<'PY'
 import hashlib, json, stat, sys
 from pathlib import Path
-files = list(Path(sys.argv[1]).parent.glob('auth.json.rotated.*'))
-assert len(files) == 2
-expected = {'rotated_rt_beta', 'rotated_rt_replacement'}
-for path in files:
+home = Path(sys.argv[1]).parent
+errors = Path(sys.argv[2]).read_text()
+assert len(list(home.glob('auth.json.rotated.*'))) == 5
+assert not list(home.glob('.spent.*'))
+for name in ('beta', 'replacement', 'partial', 'interrupted', 'write'):
+    spent = 'rt_' + name
+    digest = hashlib.sha256(spent.encode()).hexdigest()
+    assert digest not in errors and spent not in errors
+    path = home / ('auth.json.rotated.' + digest)
+    assert path.is_file()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if name in ('interrupted', 'write'):
+        continue
     tokens = json.loads(path.read_text())['tokens']
-    assert tokens['access_token'] == 'opaque' and tokens['refresh_token'] in expected
-    expected.remove(tokens['refresh_token'])
-    marker = path.with_name('.spent.' + path.name)
-    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
-    spent = tokens['refresh_token'].removeprefix('rotated_')
-    assert marker.read_bytes() == hashlib.sha256(spent.encode()).digest()
+    assert tokens['refresh_token'] == 'rotated_' + spent
+    assert tokens.get('access_token') == (None if name == 'partial' else 'opaque')
 PY
+  # Profiles tried on an earlier build may still have the separate marker.
+  sed 's/rt_beta/rt_previous/' "$HOME/before" > "$auth"
+  python3 -I -S - "$homes/beta/.spent.auth.json.rotated.previous" <<'PY'
+import hashlib, sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(hashlib.sha256(b'rt_previous').digest())
+PY
+  if "$cli" env beta >/dev/null 2>&1; then fail "ignored earlier spent marker"; fi
+  sed 's/rt_beta/rt_new_login/' "$HOME/before" > "$HOME/incoming"
+  "$cli" add beta >/dev/null 2>&1 || fail "recovery blocked re-login"
+  "$cli" env beta >/dev/null || fail "recovery blocked a fresh login"
+  cmp -s "$HOME/incoming" "$auth" || fail "did not install fresh login"
 )
 
 test_list_and_refresh_distinguish_live_cached_and_failed_homes() (

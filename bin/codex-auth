@@ -367,7 +367,8 @@ import sys
 from pathlib import Path
 
 profile_name, auth_path, expected, scope = sys.argv[1:5]
-obj = json.loads(Path(auth_path).read_text())
+original = Path(auth_path).read_bytes()
+obj = json.loads(original)
 tokens = obj.get('tokens') or {}
 
 def jwt_claims(token):
@@ -465,6 +466,29 @@ def checked_claims(tokens):
     return id_claims, access_claims, user
 
 id_claims, access_claims, user = checked_claims(tokens)
+
+def home_recovery_path(path):
+    import hashlib
+    token = tokens.get('refresh_token')
+    if not token:
+        return None
+    if not isinstance(token, str):
+        sys.exit(f"Invalid refresh token for '{profile_name}'; run codex-auth add {profile_name}")
+    digest = hashlib.sha256(token.encode())
+    record = path.with_name(path.name + '.rotated.' + digest.hexdigest())
+    blocked = f"Refresh token for '{profile_name}' already spent or pending; run codex-auth add {profile_name}"
+    try:
+        # Honor markers from earlier builds without creating a second file.
+        for marker in path.parent.glob('.spent.' + path.name + '.rotated.*'):
+            if marker.read_bytes() == digest.digest():
+                sys.exit(blocked)
+        try:
+            record.lstat()  # Even an empty record or dangling link blocks replay.
+        except FileNotFoundError:
+            return record
+    except OSError:
+        sys.exit(f"Cannot check refresh state for '{profile_name}'; run codex-auth add {profile_name}")
+    sys.exit(blocked)
 PY
     cat
   } | python3 -I -S -X utf8 - "$profile_name" "$auth_path" "$expected" "$scope" "$@"
@@ -2321,13 +2345,19 @@ print(best[1])
 PY
 }
 
+check_home_launch() {
+  auth_python "$1" "${3:-$2}" "$(profile_meta_path "$1")" home "$2" <<'PY'
+home_recovery_path(Path(sys.argv[5]))
+PY
+}
+
 env_command() {
   validate_profile_name "$1"
   is_homed "$1" || die "Profile '$1' has no home; run codex-auth home $1 first"
   local auth
   auth=$(profile_auth_path "$1")
   [[ -f "$auth" ]] || die "Profile '$1' is missing auth.json"
-  live_auth_matches_profile "$auth" "$(profile_meta_path "$1")" || die "Cannot verify the login for '$1'"
+  check_home_launch "$1" "$auth" || return 1
   printf 'CODEX_HOME=%s\n' "$(shell_quote "${auth%/*}")"
 }
 
@@ -3146,9 +3176,13 @@ sync_live_auth_to_profile_snapshot() {
     note "live auth.json does not belong to '$profile_name' — skipped snapshot sync"
     return 1
   fi
-  # Never replace a newer chain with an older one: a refresh that saved the
-  # snapshot but failed to update live auth leaves a spent token live.
-  if [[ -f "$auth_path" ]] && auth_is_older "$captured" "$auth_path"; then
+  # Only a verified renewal of the exact stash supersedes it regardless of clock skew.
+  if [[ "$scope" == default ]]; then
+    if ! cmp -s "$expected" "$auth_path"; then
+      rm -f "$captured"
+      return 1
+    fi
+  elif [[ -f "$auth_path" ]] && auth_is_older "$captured" "$auth_path"; then
     # Kept, not dropped: a clock that moved backwards can make a newer chain
     # look older.
     mv -f "$captured" "$auth_path.live-older"
@@ -3289,12 +3323,7 @@ def parse_now(value):
 
 
 original_refresh_token = tokens['refresh_token']
-if scope == 'home':
-    import hashlib
-    fingerprint = hashlib.sha256(original_refresh_token.encode()).digest()
-    for marker in path.parent.glob('.spent.' + path.name + '.rotated.*'):
-        if marker.read_bytes() == fingerprint:
-            raise SystemExit(f"Refresh token for '{profile_name}' already spent; home unchanged")
+recovery = home_recovery_path(path) if scope == 'home' else None
 
 now = parse_now(os.environ.get('CODEX_AUTH_NOW')) or dt.datetime.now(dt.timezone.utc)
 now_epoch = int(now.timestamp())
@@ -3315,10 +3344,18 @@ body = json.dumps({
 }).encode()
 req = urllib.request.Request(token_url, data=body, headers={'Content-Type': 'application/json'})
 label = f" for '{profile_name}'" if profile_name else ''
+if recovery:
+    # Reserve before sending: even an interrupted response or failed write blocks retry.
+    try:
+        fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        sys.exit(f"Cannot reserve private recovery file{label}; nothing rotated")
 try:
     with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode('utf-8', 'replace'))
+        data = json.loads(resp.read())
 except urllib.error.HTTPError as exc:
+    if recovery:
+        sys.exit(f"Token refresh{label} failed ({exc.code}); home unchanged")
     detail = exc.read().decode('utf-8', 'replace')
     try:
         parsed = json.loads(detail)
@@ -3328,35 +3365,54 @@ except urllib.error.HTTPError as exc:
     detail = ' '.join(str(detail).split())[:200]
     raise SystemExit(f"Token refresh{label} failed ({exc.code}): {detail}")
 except Exception as exc:
+    if recovery:
+        sys.exit(f"Token refresh{label} interrupted or unreadable; home unchanged")
     raise SystemExit(f"Token refresh{label} failed: {exc}")
 
-# A 200 without replacement tokens must not be treated as a rotation: the old
-# refresh token may already be consumed and stamping last_refresh would mask it.
-if not data.get('access_token') or not data.get('refresh_token'):
-    raise SystemExit(f"Token refresh{label} returned no replacement tokens — {auth_path} left untouched")
+complete = isinstance(data, dict) and all(
+    isinstance(data.get(k), str) and data[k].strip() for k in ('access_token', 'refresh_token')
+)
+if recovery and complete and data['refresh_token'] == original_refresh_token:
+    complete = False
 
 changed = []
-for key in ('id_token', 'access_token', 'refresh_token'):
-    value = data.get(key)
-    if value and value != tokens.get(key):
-        tokens[key] = value
-        changed.append(key)
-obj['last_refresh'] = now.strftime('%Y-%m-%dT%H:%M:%S.%f000Z')
+if complete:
+    for key in ('id_token', 'access_token', 'refresh_token'):
+        value = data.get(key)
+        if value and value != tokens.get(key):
+            tokens[key] = value
+            changed.append(key)
+    obj['last_refresh'] = now.strftime('%Y-%m-%dT%H:%M:%S.%f000Z')
 
-if scope == 'home':
+if recovery:
+    try:
+        with os.fdopen(fd, 'w') as fh:
+            # Never pair a partial replacement with the previous bearer.
+            json.dump(obj if complete else {'tokens': data}, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        sys.exit(f"Cannot save recovery data{label}; home unchanged")
+
+if not complete:
+    if recovery:
+        sys.exit(f"Token refresh{label} returned an incomplete replacement; response saved privately, home unchanged")
+    raise SystemExit(f"Token refresh{label} returned no replacement tokens — {auth_path} left untouched")
+
+if recovery:
     try:
         _, _, candidate = checked_claims(tokens)
         matching_keys(user, candidate)  # Older metadata may lack the current subject.
     except SystemExit as exc:
-        # The old refresh token may be spent. Keep each rejected chain private.
-        import tempfile
-        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix=path.name + '.rotated.', delete=False) as recovery:
-            json.dump(obj, recovery, indent=2)
-        marker = path.parent / ('.spent.' + Path(recovery.name).name)
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(fingerprint)
-        raise SystemExit(f"{exc} — home unchanged; rotated tokens saved to {recovery.name}")
+        sys.exit(f"{exc} — home unchanged; rotated tokens saved privately")
+    try:
+        if path.read_bytes() != original:
+            sys.exit(f"Auth file changed during refresh{label}; rotated tokens saved privately")
+        os.replace(recovery, path)
+    except OSError:
+        sys.exit(f"Cannot update home{label}; rotated tokens saved privately")
+    print(json.dumps({'status': 'rotated', 'changed': changed}))
+    sys.exit(0)
 
 
 def write_private(target_path, data):
@@ -3575,9 +3631,9 @@ touch_one_profile() {
   before_auth=$(mktemp) || return 1
   cp "$auth" "$before_auth" || return 1
   if is_homed "$profile_name"; then
-    if ! live_auth_matches_profile "$before_auth" "$(profile_meta_path "$profile_name")" || ! cmp -s "$before_auth" "$auth"; then
+    if ! check_home_launch "$profile_name" "$auth" "$before_auth" || ! cmp -s "$before_auth" "$auth"; then
       rm -f "$before_auth"
-      note "Cannot verify the login for '$profile_name'; not running codex"
+      note "Not running codex for '$profile_name'"
       return 1
     fi
     exec_home=${auth%/*}
