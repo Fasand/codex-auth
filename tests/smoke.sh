@@ -362,6 +362,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         # /usage-unused: a 5h window nobody has used yet (reset = now + window).
         unused = self.path.endswith("/usage-unused")
+        if unused and os.environ.get("MOCK_SWAP_HOME"):
+            fixture = os.path.dirname(port_file)
+            os.replace(f"{fixture}/swap", f"{fixture}/.codex-homes/beta/auth.json")
         # MOCK_RESET_LAG=n: the n-th usage read after a consume shows the
         # windows reset (unset: the server never catches up).
         lag = os.environ.get("MOCK_RESET_LAG")
@@ -452,7 +455,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def log_message(self, format, *args):
-        return
+        if os.environ.get("MOCK_REQUEST_LOG"):
+            with open(os.environ["MOCK_REQUEST_LOG"], "a") as log:
+                print(self.command, self.path, file=log)
 
 with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     with open(port_file, "w", encoding="utf-8") as fh:
@@ -1084,7 +1089,8 @@ JSON
 
 # Each home test runs in a subshell: the destination uses HOME, not CODEX_HOME.
 setup_home_profiles() {
-  HOME=$(mktemp -d "${TMPDIR:-/tmp}/profile homes.XXXXXX")
+  local tmpdir=${TMPDIR:-/tmp}
+  HOME=$(mktemp -d "${tmpdir%/}/profile homes.XXXXXX")
   export HOME CODEX_HOME="$HOME/custom" NO_COLOR=1
   cli="$ROOT_DIR/bin/codex-auth"
   profiles="$CODEX_HOME/accounts/profiles"
@@ -1165,6 +1171,33 @@ test_home_refuses_to_replace_an_existing_login() (
   [[ ! -e "$homes/beta" && -f "$profiles/beta/auth.json" && ! -L "$profiles/beta/auth.json" ]] || fail "home partially migrated beta"
 )
 
+test_home_preflights_destination_directories() (
+  setup_home_profiles
+  local output
+  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  : > "$homes"
+  if output=$("$cli" home beta --dry-run 2>&1); then fail "accepted a file as the homes root"; fi
+  assert_contains "$output" "not a directory: $homes"
+  mv "$homes" "$HOME/file"
+  mkdir "$homes"
+  mv "$HOME/file" "$homes/gamma"
+  if output=$("$cli" home beta gamma 2>&1); then fail "accepted a file as gamma's home"; fi
+  assert_contains "$output" "not a directory: $homes/gamma"
+  assert_not_contains "$output" "Move "
+  [[ ! -e "$homes/beta" && ! -L "$profiles/beta/auth.json" ]] || fail "batch partially migrated beta"
+)
+
+test_home_rejects_cross_device_dry_run() (
+  setup_home_profiles
+  local output
+  # /dev is a separate mount on Linux and macOS. Only stat it, never write.
+  python3 -I -S -c 'import os, sys; sys.exit(os.stat("/dev").st_dev == os.stat(sys.argv[1]).st_dev)' "$profiles" || return 0
+  if output=$(HOME=/dev "$cli" home beta --dry-run 2>&1); then fail "planned a cross-device move"; fi
+  assert_contains "$output" "same filesystem"
+  assert_not_contains "$output" "Move "
+  [[ -f "$profiles/beta/auth.json" && ! -L "$profiles/beta/auth.json" ]] || fail "dry run moved beta"
+)
+
 test_home_rejects_active_and_duplicate_logins_before_moving_anything() (
   setup_home_profiles
   local output
@@ -1199,6 +1232,17 @@ test_home_add_updates_one_login_and_preserves_unmatched_logins() (
   cmp -s "$HOME/incoming" "$CODEX_HOME/accounts"/auth.json.unmatched.* || fail "lost unmatched login"
   cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "lost default login"
   cmp -s "$HOME/beta.before" "$auth" || fail "lost beta login"
+
+  # Fail only the final installation, even when the suite runs as root.
+  printf '%s\n' '#!/bin/bash' '[[ ${!#} != "$HOME/.codex-homes/beta/auth.json" ]] || exit 1' 'exec /bin/mv "$@"' > "$HOME/mv"
+  chmod +x "$HOME/mv"
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"newer"}}' > "$HOME/incoming"
+  if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored failed installation"; fi
+  assert_contains "$output" "Could not update home"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost login after failed installation"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "failed installation changed default login"
+  cmp -s "$HOME/beta.before" "$auth" || fail "failed installation changed beta"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "failed installation changed marker"
 )
 
 test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
@@ -1305,6 +1349,54 @@ test_list_uses_only_the_homes_own_session_estimates() (
   assert_contains "$output" "~75%"
   assert_contains "$output" "~70%"
   assert_not_contains "$output" "~99%"
+)
+
+test_home_refuses_a_different_login() (
+  setup_home_profiles
+  local output auth="$homes/beta/auth.json"
+  "$cli" home beta >/dev/null
+  cp "$auth" "$HOME/beta.before"
+  cp "$profiles/beta/meta.json" "$HOME/meta.before"
+  # A second user in the same workspace has the same account_id.
+  create_profile_fixture_with_jwts "$HOME" other other@example.com acct_beta 1790000000 1790000000
+  cp "$HOME/accounts/profiles/other/auth.json" "$auth"
+  export MOCK_REQUEST_LOG="$HOME/requests" CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' ': > "$HOME/started"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  start_home_mock
+  export CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused"
+  export CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits"
+  if output=$("$cli" refresh beta 2>&1); then fail "queried another user's usage"; fi
+  assert_contains "$output" "Cannot verify the login"
+  if "$cli" reset beta --yes >/dev/null 2>&1; then fail "redeemed another user's credits"; fi
+  if "$cli" refresh-tokens --force beta >/dev/null 2>&1; then fail "rotated another user's login"; fi
+  if "$cli" touch beta >/dev/null 2>&1; then fail "touched another user's home"; fi
+  if "$cli" env beta >/dev/null 2>&1; then fail "exported another user's home"; fi
+  [[ ! -e "$HOME/started" && ! -s "$MOCK_REQUEST_LOG" ]] || fail "a mismatched login reached Codex or the mock"
+  cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "changed beta's identity"
+  cmp -s "$HOME/accounts/profiles/other/auth.json" "$auth" || fail "changed the other login"
+
+  # A valid launch can also end with a different login. Don't truncate meta.
+  cp "$HOME/beta.before" "$auth"
+  printf '%s\n' '#!/bin/bash' 'cp "$HOME/accounts/profiles/other/auth.json" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
+  if "$cli" touch beta >/dev/null 2>&1; then fail "accepted a login change during touch"; fi
+  cmp -s "$HOME/accounts/profiles/other/auth.json" "$auth" || fail "mock did not swap the home login"
+  cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "touch replaced beta's identity"
+)
+
+test_home_reset_rechecks_login_after_usage() (
+  setup_home_profiles
+  "$cli" home beta >/dev/null
+  cp "$profiles/alpha/auth.json" "$HOME/swap"
+  export MOCK_SWAP_HOME=1 MOCK_REQUEST_LOG="$HOME/requests"
+  start_home_mock
+  local output
+  if output=$(CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits" "$cli" reset beta --yes 2>&1); then
+    fail "reset redeemed after the home login changed"
+  fi
+  assert_contains "$output" "Cannot verify the login"
+  assert_contains "$(cat "$MOCK_REQUEST_LOG")" "GET /usage-unused"
+  assert_not_contains "$(cat "$MOCK_REQUEST_LOG")" "POST"
 )
 
 test_home_usage_refresh_does_not_fall_back_to_default_login() (
@@ -2113,7 +2205,7 @@ test_refresh_live_fallback_syncs_snapshot_when_live_account_matches() {
   local home_dir port_file server_pid output usage_url
   home_dir=$(mktemp -d)
   create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
-  printf 'beta\n' > "$home_dir/accounts/current_profile"
+  # No marker: identify the rotated live login just as list's star does.
   cat > "$home_dir/auth.json" <<'JSON'
 {"tokens":{"access_token":"token_live_beta","account_id":"acct_beta"}}
 JSON
@@ -2125,9 +2217,11 @@ JSON
   usage_url="http://127.0.0.1:$(cat "$port_file")/usage"
 
   output=$(NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="$usage_url" /bin/bash "$ROOT_DIR/bin/codex-auth" list)
+  assert_contains "$output" "* beta"
   assert_contains "$output" "5h 84%"
   grep -q token_beta "$home_dir/accounts/profiles/beta/auth.json" || fail "list synced a snapshot"
 
+  printf 'gone\n' > "$home_dir/accounts/current_profile"
   output=$(TZ=Europe/Prague NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="$usage_url" /bin/bash "$ROOT_DIR/bin/codex-auth" refresh beta 2>&1)
   assert_contains "$output" "snapshot was stale — auto-synced from live Codex session"
   assert_contains "$output" "Refreshed beta"
@@ -2776,6 +2870,8 @@ main() {
   test_home_dry_run_env_idempotency_and_switch
   test_home_batch_dry_run_changes_nothing
   test_home_refuses_to_replace_an_existing_login
+  test_home_preflights_destination_directories
+  test_home_rejects_cross_device_dry_run
   test_home_rejects_active_and_duplicate_logins_before_moving_anything
   test_home_add_updates_one_login_and_preserves_unmatched_logins
   test_pick_ranks_only_live_headroom_across_snapshots_and_homes
@@ -2784,6 +2880,8 @@ main() {
   test_list_and_refresh_distinguish_live_cached_and_failed_homes
   test_list_uses_only_the_homes_own_session_estimates
   test_home_usage_refresh_does_not_fall_back_to_default_login
+  test_home_refuses_a_different_login
+  test_home_reset_rechecks_login_after_usage
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read

@@ -218,9 +218,9 @@ CODEX_HOME="$HOME/.codex-homes/personal" codex
 
 `codex-auth env personal` prints a shell-quoted assignment for the last line. Scope it to the Codex process so future `codex-auth` commands still see the original profile directory.
 
-- `home` accepts several names. It checks for active or duplicate logins and conflicting destinations before moving anything. Repeating it keeps existing homes. The dry run only prints the plan.
+- `home` accepts several names. Each snapshot and its destination must be on the same filesystem. It checks this, active or duplicate logins, and destination conflicts for the whole batch before moving anything. Repeating it keeps existing homes. The dry run only prints the plan.
 - The login moves to `~/.codex-homes/<name>/auth.json`. The old snapshot becomes a link, not a second copy. Sessions stay separate. Links share `config.toml`, `AGENTS.md`, `skills`, `prompts`, `rules` and `hooks.json` with the original home.
-- Use `add <name>` to renew the same login. If you sign in to an unknown account instead, the command restores the default login and reports where it kept the unmatched one. `switch`, `save`, `rename` and `remove` are for snapshots only. There is no automatic move back.
+- Use `add <name>` to renew the same login. If the login doesn't match or installation in the home fails, the command restores the default login and reports where it kept the incoming one. `switch`, `save`, `rename` and `remove` are for snapshots only. There is no automatic move back.
 - `codex-auth pick` prints just the name with the most 5-hour headroom across snapshots and homes. Use `codex-auth pick --need weekly --plan pro` to change the window or filter by plan (`pro` or `plus`). It skips failed lookups, exhausted profiles and session estimates, breaks ties by name and exits nonzero if nothing qualifies. It never switches profiles.
 
 ### Timezone display
