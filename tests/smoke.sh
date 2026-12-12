@@ -2,11 +2,15 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.13.5"
+EXPECTED_VERSION="0.14.0"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
 export CODEX_AUTH_NO_UPDATE_CHECK=1
+# Unmocked lookups (including list's offline cache tests) must stay local.
+export CODEX_AUTH_USAGE_URL=http://127.0.0.1:9/usage
+export CODEX_AUTH_TOKEN_URL=http://127.0.0.1:9/oauth/token
+unset CODEX_AUTH_RESET_CREDITS_URL
 
 fail() {
   echo "FAIL: $*" >&2
@@ -507,8 +511,8 @@ test_readme_documents_installing_a_specific_tagged_version() {
   local readme
   readme=$(cat "$ROOT_DIR/README.md")
   assert_contains "$readme" "Install a specific tagged version"
-  assert_contains "$readme" "https://raw.githubusercontent.com/Fasand/codex-auth/0.11.0/install.sh"
-  assert_contains "$readme" "--from https://raw.githubusercontent.com/Fasand/codex-auth/0.11.0"
+  assert_contains "$readme" "https://raw.githubusercontent.com/Fasand/codex-auth/0.13.0/install.sh"
+  assert_contains "$readme" "--from https://raw.githubusercontent.com/Fasand/codex-auth/0.13.0"
 }
 
 test_version_flag_reports_the_current_version() {
@@ -561,7 +565,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-04"
+  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-12"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }

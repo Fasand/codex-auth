@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.13.5"
+APP_VERSION="0.14.0"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
 ACCOUNTS_DIR="$CODEX_HOME/accounts"
 PROFILES_DIR="$ACCOUNTS_DIR/profiles"
+HOMES_DIR="$HOME/.codex-homes"
 CURRENT_PROFILE_FILE="$ACCOUNTS_DIR/current_profile"
 SESSIONS_DIR="${CODEX_AUTH_SESSIONS_DIR:-$CODEX_HOME/sessions}"
 CRON_DIR="$ACCOUNTS_DIR/cron"
@@ -53,7 +54,12 @@ Manage multiple ChatGPT Codex auth.json profiles.
 
 Commands:
   list [--utc] [--with-stats]
-                            List saved profiles with account info and cached usage
+                            List profiles, homes and live usage (cached on failure)
+  home <name>... [--dry-run]
+                            Move inactive snapshots into separate Codex homes
+  env <name>                Print a shell-quoted CODEX_HOME assignment for a home
+  pick [--need 5h|weekly] [--plan pro|plus]
+                            Print the profile name with the most live headroom
   current [--utc]           Show the currently active auth profile or current auth summary
   save <name>               Save the current auth.json as a named profile
   switch [name]             Switch to a saved profile (interactive if name omitted)
@@ -230,8 +236,24 @@ profile_dir() {
   printf '%s\n' "$PROFILES_DIR/$1"
 }
 
+is_homed() {
+  [[ -L "$PROFILES_DIR/$1/auth.json" ]]
+}
+
+require_snapshot() {
+  ! is_homed "$1" || die "Profile '$1' has its own home; use codex-auth env $1 instead"
+}
+
 profile_auth_path() {
-  printf '%s/auth.json\n' "$(profile_dir "$1")"
+  local path="$PROFILES_DIR/$1/auth.json"
+  if is_homed "$1"; then
+    # Atomic token writes must replace the file in the home, not this link.
+    local home="$HOMES_DIR/$1"
+    [[ ! -L "$HOMES_DIR" && ! -L "$home" && ! -L "$home/auth.json" && "$(readlink "$path")" == "$home/auth.json" ]] \
+      || die "Invalid home link for '$1'"
+    path="$home/auth.json"
+  fi
+  printf '%s\n' "$path"
 }
 
 profile_meta_path() {
@@ -243,7 +265,6 @@ profile_usage_path() {
 }
 
 list_profile_names() {
-  ensure_dirs
   local dir
   # Names may start with a dot (.work). The globs are disjoint even under
   # dotglob and never match . or ..; a hidden directory is a profile only with
@@ -251,7 +272,7 @@ list_profile_names() {
   for dir in "$PROFILES_DIR"/[!.]* "$PROFILES_DIR"/.[!.]* "$PROFILES_DIR"/..?*; do
     [[ -d "$dir" ]] || continue
     case ${dir##*/} in
-      .*) [[ ${dir##*/} =~ ^[A-Za-z0-9._-]+$ && -f "$dir/auth.json" ]] || continue ;;
+      .*) [[ ${dir##*/} =~ ^[A-Za-z0-9._-]+$ && ( -f "$dir/auth.json" || -L "$dir/auth.json" ) ]] || continue ;;
     esac
     basename "$dir"
   done | sort
@@ -261,6 +282,7 @@ find_matching_profile() {
   [[ -f "$AUTH_FILE" ]] || return 1
   local name path
   while IFS= read -r name; do
+    is_homed "$name" && continue
     path=$(profile_auth_path "$name")
     [[ -f "$path" ]] || continue
     if cmp -s "$AUTH_FILE" "$path"; then
@@ -2057,9 +2079,150 @@ stats_command() {
   render_session_stats stats "$use_utc" "$focus_period" 31 "$force_recompute"
 }
 
+home_command() {
+  local dry=0 name auth other
+  local -a names=()
+  for name in "$@"; do
+    case "$name" in
+      --dry-run) dry=1 ;;
+      -*) die "Usage: codex-auth home <name>... [--dry-run]" ;;
+      *) validate_profile_name "$name"; names+=("$name") ;;
+    esac
+  done
+  (( ${#names[@]} )) || die "Usage: codex-auth home <name>... [--dry-run]"
+  (( dry )) || acquire_auth_lock
+  for name in "${names[@]}"; do
+    auth=$(profile_auth_path "$name")
+    [[ -f "$auth" ]] || die "Unknown profile '$name' or missing auth.json"
+    if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; }; then
+      die "Profile '$name' is active; switch to another snapshot before moving it"
+    fi
+    if other=$(login_saved_as_other "$name" "$auth"); then
+      die "This login is also saved as '$other'; resolve the duplicate before moving '$name'"
+    fi
+  done
+  python3 -I -S -X utf8 - "$CODEX_HOME" "$HOMES_DIR" "$dry" "${names[@]}" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+base, root = (Path(p).absolute() for p in sys.argv[1:3])
+dry = sys.argv[3] == '1'
+shared = ('config.toml', 'AGENTS.md', 'skills', 'prompts', 'rules', 'hooks.json')
+plans = []
+for name in dict.fromkeys(sys.argv[4:]):
+    src = base / 'accounts' / 'profiles' / name / 'auth.json'
+    home = root / name
+    dst = home / 'auth.json'
+    if src.parent.is_symlink() or root.is_symlink() or home.is_symlink():
+        sys.exit(f"codex-auth: refusing symlinked directory for '{name}'")
+    if not src.is_symlink() and os.path.lexists(dst):
+        sys.exit(f"codex-auth: refusing to overwrite {dst}")
+    links = []
+    for entry in shared:
+        link = home / entry
+        if not os.path.lexists(link):
+            links.append(link)
+        elif not link.is_symlink() or os.readlink(link) != str(base / entry):
+            sys.exit(f"codex-auth: refusing to replace {link}")
+    if (home / 'sessions').is_symlink():
+        sys.exit(f"codex-auth: sessions must be isolated in {home}")
+    plans.append((src, dst, links))
+
+for src, dst, links in plans:
+    home = dst.parent
+    moving = not src.is_symlink()
+    print(('Dry run: ' if dry else '') + (f'Move {src} -> {dst}' if moving else f'Already homed: {home}'))
+    if dry:
+        for link in links:
+            print(f'  Link {link} -> {base / link.name}')
+        continue
+    root.mkdir(mode=0o700, exist_ok=True)
+    home.mkdir(mode=0o700, exist_ok=True)
+    for link in links:
+        link.symlink_to(base / link.name)
+    if moving:
+        # Publish without overwriting or copying; swap the snapshot for a
+        # pointer only once its inode is reachable at the new location.
+        tmp = src.with_name('auth.json.homing')
+        tmp.symlink_to(dst)
+        try:
+            src.chmod(0o600)
+            os.link(src, dst)
+            try:
+                tmp.replace(src)
+            except OSError:
+                dst.unlink()
+                raise
+        finally:
+            tmp.unlink(missing_ok=True)
+PY
+}
+
+pick_command() {
+  local need="" plan="" name
+  local usage="Usage: codex-auth pick [--need 5h|weekly] [--plan pro|plus]"
+  while (( $# )); do
+    case "$1" in
+      --need) [[ -z "$need" && ( ${2:-} == 5h || ${2:-} == weekly ) ]] || die "$usage"; need=$2 ;;
+      --plan) [[ -z "$plan" && ( ${2:-} == pro || ${2:-} == plus ) ]] || die "$usage"; plan=$2 ;;
+      *) die "$usage" ;;
+    esac
+    shift 2
+  done
+  acquire_auth_lock
+  local -a candidates=()
+  while IFS= read -r name; do
+    if refresh_usage_for_profile "$name" >/dev/null; then
+      candidates+=("$name")
+    fi
+  done < <(list_profile_names)
+  (( ${#candidates[@]} )) || die "No profiles with live usage"
+  python3 -I -S -X utf8 - "$PROFILES_DIR" "${need:-5h}" "$plan" "${candidates[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root, need, plan = sys.argv[1:4]
+seconds = 18000 if need == '5h' else 604800
+best = None
+for name in sorted(sys.argv[4:]):
+    usage = json.loads((Path(root) / name / 'usage.json').read_text())
+    if plan and usage.get('plan_type') != plan:
+        continue
+    rate = usage.get('rate_limit') or {}
+    if rate.get('limit_reached') or rate.get('allowed') is False:
+        continue
+    # A weekly-only plan reports it as primary. Never rank session estimates.
+    remaining = {}
+    for key, default in [('primary_window', 18000), ('secondary_window', 604800)]:
+        window = rate.get(key) or {}
+        used = window.get('used_percent')
+        if used is not None:
+            remaining[window.get('limit_window_seconds') or default] = 100 - float(used)
+    if seconds not in remaining or not all(0 < value <= 100 for value in remaining.values()):
+        continue
+    if best is None or remaining[seconds] > best[0]:
+        best = remaining[seconds], name
+if best is None:
+    sys.exit(f'codex-auth: No matching profile with live {need} headroom')
+print(best[1])
+PY
+}
+
+env_command() {
+  validate_profile_name "$1"
+  is_homed "$1" || die "Profile '$1' has no home; run codex-auth home $1 first"
+  local auth
+  auth=$(profile_auth_path "$1")
+  [[ -f "$auth" ]] || die "Profile '$1' is missing auth.json"
+  printf 'CODEX_HOME=%s\n' "$(shell_quote "${auth%/*}")"
+}
+
 save_profile() {
   local profile_name=$1
   validate_profile_name "$profile_name"
+  require_snapshot "$profile_name"
   require_auth_file
   ensure_dirs
   local dir auth_copy meta_path
@@ -2157,6 +2320,7 @@ choose_profile_interactive() {
   printf $'PROFILE\t  PROFILE                   EMAIL                             LIMIT     LIMIT 2\n' > "$entries_file"
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
+    is_homed "$name" && continue
     profile_switch_row_tsv "$name" "$active_name" >> "$entries_file"
   done < <(list_profile_names)
   [[ $(wc -l < "$entries_file") -gt 1 ]] || die "No saved profiles to select"
@@ -2294,6 +2458,7 @@ switch_profile() {
     target=$(choose_profile_interactive "$active_name")
   fi
   validate_profile_name "$target"
+  require_snapshot "$target"
   local dir src
   dir=$(profile_dir "$target")
   [[ -d "$dir" ]] || die "Unknown profile '$target'"
@@ -2390,6 +2555,20 @@ add_profile() {
   if other=$(login_saved_as_other "$profile_name"); then
     note "This login is already saved as '$other'; saving the fresh login there instead of as '$profile_name'"
     profile_name=$other
+  fi
+  if is_homed "$profile_name"; then
+    local home_auth meta
+    home_auth=$(profile_auth_path "$profile_name")
+    meta=$(profile_meta_path "$profile_name")
+    live_auth_matches_profile "$AUTH_FILE" "$meta" || die "Login does not match '$profile_name'; home unchanged, new login left at $AUTH_FILE${stash:+, previous login at $stash}"
+    chmod 600 "$AUTH_FILE"
+    mv -f "$AUTH_FILE" "$home_auth"
+    [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
+    ADD_STASH=""
+    write_meta_file "$profile_name" "$home_auth" "$meta"
+    best_effort_refresh_usage "$profile_name"
+    note "Updated home for '$profile_name'"
+    return 0
   fi
   save_profile "$profile_name"
   # Only discard the stash once the new profile is safely saved.
@@ -2562,6 +2741,7 @@ rename_profile() {
   local new_name=$2
   validate_profile_name "$old_name"
   validate_profile_name "$new_name"
+  require_snapshot "$old_name"
   local old_dir new_dir
   old_dir=$(profile_dir "$old_name")
   new_dir=$(profile_dir "$new_name")
@@ -2581,6 +2761,7 @@ rename_profile() {
 remove_profile() {
   local profile_name=$1
   validate_profile_name "$profile_name"
+  require_snapshot "$profile_name"
   local dir
   dir=$(profile_dir "$profile_name")
   [[ -d "$dir" ]] || die "Unknown profile '$profile_name'"
@@ -2838,6 +3019,7 @@ token_status_command() {
 sync_live_auth_to_profile_snapshot() {
   local profile_name=$1
   validate_profile_name "$profile_name"
+  is_homed "$profile_name" && return 1
   require_auth_file
   local auth_path meta_path
   auth_path=$(profile_auth_path "$profile_name")
@@ -2932,12 +3114,12 @@ refuse_legacy_marker() {
 # account). Two names for one login share one single-use refresh token, so
 # bulk rotation spends it twice and kills one of them (SP-2644).
 login_saved_as_other() {
-  local name=$1 other
-  [[ -f "$AUTH_FILE" ]] || return 1
+  local name=$1 auth=${2:-$AUTH_FILE} other
+  [[ -f "$auth" ]] || return 1
   while IFS= read -r other; do
     [[ "$other" != "$name" && -f "$(profile_auth_path "$other")" ]] || continue
-    if cmp -s "$AUTH_FILE" "$(profile_auth_path "$other")" \
-      || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$other")"; then
+    if cmp -s "$auth" "$(profile_auth_path "$other")" \
+      || live_auth_matches_profile "$auth" "$(profile_meta_path "$other")"; then
       printf '%s\n' "$other"
       return 0
     fi
@@ -2955,6 +3137,7 @@ find_live_profile() {
     # A marker of . or .. predates their refusal (0.13.4): refuse_legacy_marker
     # stops the commands that would overwrite its live tokens.
     [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
+    is_homed "$name" && continue
     if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; then
       printf '%s\n' "$name"
       return 0
@@ -3150,7 +3333,7 @@ refresh_tokens_for_profile() {
   # the live file and sync back, instead of replaying the snapshot's possibly
   # superseded refresh token — replaying an old token gets the whole grant
   # revoked server-side.
-  if [[ -f "$AUTH_FILE" ]] && live_auth_matches_profile "$AUTH_FILE" "$meta_path"; then
+  if ! is_homed "$profile_name" && [[ -f "$AUTH_FILE" ]] && live_auth_matches_profile "$AUTH_FILE" "$meta_path"; then
     target_is_live=1
   fi
 
@@ -3294,27 +3477,32 @@ touch_one_profile() {
   local profile_name=$1
   validate_profile_name "$profile_name"
   [[ -d "$(profile_dir "$profile_name")" ]] || die "Unknown profile '$profile_name'"
-  local tmp_dir codex_output before_auth status=0
+  local tmp_dir codex_output before_auth status=0 auth exec_home="$CODEX_HOME"
+  auth=$(profile_auth_path "$profile_name") || return 1
   note "Touching $profile_name"
   # The sync after codex needs an identity to check against.
   [[ -f "$(profile_meta_path "$profile_name")" ]] \
-    || write_meta_file "$profile_name" "$(profile_auth_path "$profile_name")" "$(profile_meta_path "$profile_name")"
-  before_auth=$(mktemp)
-  cp "$(profile_auth_path "$profile_name")" "$before_auth"
-  # Called under `if`, so errexit is off here: check the switch by its result.
-  (switch_profile "$profile_name" >/dev/null 2>&1) || true
-  if ! cmp -s "$AUTH_FILE" "$(profile_auth_path "$profile_name")" \
-    || [[ "$(cat "$CURRENT_PROFILE_FILE" 2>/dev/null)" != "$profile_name" ]]; then
-    rm -f "$before_auth"
-    note "Could not switch to '$profile_name'; not running codex"
-    return 1
+    || write_meta_file "$profile_name" "$auth" "$(profile_meta_path "$profile_name")" || return 1
+  before_auth=$(mktemp) || return 1
+  cp "$auth" "$before_auth" || return 1
+  if is_homed "$profile_name"; then
+    exec_home=${auth%/*}
+  else
+    # Called under `if`, so errexit is off here: check the switch by its result.
+    (switch_profile "$profile_name" >/dev/null 2>&1) || true
+    if ! cmp -s "$AUTH_FILE" "$auth" \
+      || [[ "$(cat "$CURRENT_PROFILE_FILE" 2>/dev/null)" != "$profile_name" ]]; then
+      rm -f "$before_auth"
+      note "Could not switch to '$profile_name'; not running codex"
+      return 1
+    fi
   fi
   tmp_dir=$(mktemp -d)
   codex_output=$(mktemp)
   # In the background and waited on: bash runs the INT/TERM trap during
   # `wait`, and on_exit stops this child before restoring auth (SP-2631 F7).
   local codex_status=0
-  "$CODEX_AUTH_CODEX_BIN" exec \
+  CODEX_HOME="$exec_home" "$CODEX_AUTH_CODEX_BIN" exec \
     --ephemeral \
     --ignore-user-config \
     --ignore-rules \
@@ -3326,12 +3514,16 @@ touch_one_profile() {
   wait "$TOUCH_CHILD" || codex_status=$?
   TOUCH_CHILD=""
   if [[ $codex_status -eq 0 ]]; then
-    if sync_live_auth_to_profile_snapshot "$profile_name"; then
-      report_touch_token_change "$profile_name" "$before_auth" "$(profile_auth_path "$profile_name")" >&2
+    if is_homed "$profile_name"; then
+      live_auth_matches_profile "$auth" "$(profile_meta_path "$profile_name")" \
+        && write_meta_file "$profile_name" "$auth" "$(profile_meta_path "$profile_name")" || status=1
     else
-      # Identity guard refused the sync — the live auth.json belongs to a
-      # different account, so this touch cannot be trusted as a success.
-      status=1
+      sync_live_auth_to_profile_snapshot "$profile_name" || status=1
+    fi
+    if [[ $status -eq 0 ]]; then
+      report_touch_token_change "$profile_name" "$before_auth" "$auth" >&2
+    else
+      note "Could not verify or save auth for '$profile_name'"
     fi
   else
     status=$codex_status
@@ -3366,6 +3558,23 @@ touch_command() {
 
   acquire_auth_lock
 
+  local failure_count=0
+  for name in "${targets[@]}"; do
+    if ! is_homed "$name" && [[ $TOUCH_ARMED -eq 0 ]]; then
+      touch_backup
+    fi
+    if touch_one_profile "$name"; then
+      note "Touched '$name'"
+    else
+      failure_count=$((failure_count + 1))
+      note "Touch failed for '$name'"
+    fi
+  done
+  touch_restore || failure_count=$((failure_count + 1))
+  (( failure_count == 0 ))
+}
+
+touch_backup() {
   # By identity, not bytes: live tokens rotated since the snapshot still
   # belong to that profile, and restoring the pre-touch bytes would put a
   # superseded refresh token back live (SP-2630).
@@ -3385,20 +3594,6 @@ touch_command() {
   fi
   # From here an interrupt restores the original account (on_exit).
   TOUCH_ARMED=1
-
-  local failure_count=0
-  for name in "${targets[@]}"; do
-    if touch_one_profile "$name"; then
-      note "Touched '$name'"
-    else
-      failure_count=$((failure_count + 1))
-      note "Touch failed for '$name'"
-    fi
-  done
-
-  touch_restore || failure_count=$((failure_count + 1))
-
-  (( failure_count == 0 ))
 }
 
 touch_restore() {
@@ -4719,8 +4914,8 @@ maybe_check_for_update() {
 main() {
   local cmd=${1:-help}
   case "$cmd" in
-    help|-h|--help|version|-v|--version|update|cron)
-      # No update check for meta commands or cron-driven runs.
+    help|-h|--help|version|-v|--version|update|cron|home|env|pick)
+      # Keep dry runs side-effect free and machine-readable commands prompt-free.
       ;;
     *)
       maybe_check_for_update || true
@@ -4729,6 +4924,18 @@ main() {
   case "$cmd" in
     help|-h|--help)
       usage
+      ;;
+    home)
+      shift
+      home_command "$@"
+      ;;
+    env)
+      [[ $# -eq 2 ]] || die "Usage: codex-auth env <name>"
+      env_command "$2"
+      ;;
+    pick)
+      shift
+      pick_command "$@"
       ;;
     list)
       shift
