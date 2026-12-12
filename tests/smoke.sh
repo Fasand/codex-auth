@@ -307,6 +307,7 @@ start_mock_usage_server() {
 import http.server
 import json
 import os
+import socket
 import socketserver
 import sys
 
@@ -430,6 +431,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             body = {}
         refresh_token = str(body.get("refresh_token") or "")
+        if refresh_token == "rt_redirect":
+            self.send_response(302)
+            self.send_header("Location", refused_url)
+            self.end_headers()
+            return
         if refresh_token == "rt_interrupted":
             import hashlib
             from pathlib import Path
@@ -470,7 +476,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with open(os.environ["MOCK_REQUEST_LOG"], "a") as log:
                 print(self.command, self.path, file=log)
 
-with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+with socket.socket() as refused, socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+    # Reserve a loopback port without listening, so connect reliably fails.
+    refused.bind(("127.0.0.1", 0))
+    refused_url = f"http://127.0.0.1:{refused.getsockname()[1]}/oauth/token"
+    with open(port_file + ".refused", "w", encoding="utf-8") as fh:
+        fh.write(refused_url)
     with open(port_file, "w", encoding="utf-8") as fh:
         fh.write(str(httpd.server_address[1]))
     httpd.serve_forever()
@@ -1354,6 +1365,31 @@ test_home_add_keeps_a_verified_default_renewal() (
   [[ $(cat "$marker") == stale ]] || fail "changed marker"
 )
 
+test_interrupted_add_installs_verified_home_renewal() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json" output
+  "$cli" home beta >/dev/null
+  cp "$CODEX_HOME/auth.json" "$HOME/default.before"
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex" MOCK_ROTATED_ID="$beta_id" MOCK_REQUEST_LOG="$HOME/requests"
+  printf '%s\n' '#!/bin/bash' 'cp "$HOME/incoming" "$CODEX_HOME/auth.json"' 'kill -TERM "$PPID"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  start_home_mock rt_beta
+  # A verified but incomplete renewal must not leave the old chain usable.
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s","refresh_token":"rt_incomplete"}}\n' "$beta_id" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "incomplete add reported success"; fi
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost incomplete renewal"
+  if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "accepted spent home login"; fi
+  assert_contains "$output" "already spent"
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "sent spent home login"
+
+  sed 's/rt_beta/rt_renewed/' "$auth" > "$HOME/incoming"
+  if "$cli" add beta >/dev/null 2>&1; then fail "interrupted add reported success"; fi
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "interruption changed default"
+  cmp -s "$HOME/incoming" "$auth" || fail "interruption left a spent home login"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "could not refresh renewed home"
+  grep -q rotated_rt_renewed "$auth" || fail "did not use the renewed login"
+)
+
 test_home_add_rolls_back_staging_failures() (
   setup_home_profiles
   local output auth="$homes/beta/auth.json"
@@ -1480,6 +1516,29 @@ test_home_refresh_touch_and_cron_stay_isolated() (
   [[ "$(readlink "$profiles/beta/auth.json")" == "$auth" ]] || fail "rotation replaced the home link"
   cmp -s "$HOME/before" "$CODEX_HOME/auth.json" || fail "home operation changed default auth"
   [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "home operation changed the marker"
+)
+
+test_home_refresh_releases_only_unsent_reservations() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json" output
+  "$cli" home beta >/dev/null
+  export MOCK_ROTATED_ID="$beta_id" MOCK_REQUEST_LOG="$HOME/requests"
+  start_home_mock
+  if CODEX_AUTH_TOKEN_URL="$(cat "$HOME/port.refused")" "$cli" refresh-tokens --force beta >/dev/null 2>&1; then
+    fail "refused connection reported success"
+  fi
+  "$cli" env beta >/dev/null || fail "initial refusal blocked the home"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "initial refusal blocked retry"
+  grep -q rotated_rt_beta "$auth" || fail "retry did not rotate the home"
+
+  # A refused redirect happens after the original server received the POST.
+  sed 's/rotated_rt_beta/rt_redirect/' "$auth" > "$HOME/redirect"
+  mv "$HOME/redirect" "$auth"
+  : > "$MOCK_REQUEST_LOG"
+  if "$cli" refresh-tokens --force beta >/dev/null 2>&1; then fail "redirect reported success"; fi
+  if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "retried after redirect"; fi
+  assert_contains "$output" "already spent"
+  [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "expected exactly one POST"
 )
 
 test_home_refresh_preserves_unverified_rotations() (
@@ -2038,6 +2097,36 @@ JSON
   assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rotated_rt_live"
   assert_not_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_stale"
 }
+
+test_refresh_tokens_checks_legacy_snapshot_bearer() (
+  setup_home_profiles
+  local auth="$profiles/alpha/auth.json" id bearer other saved
+  id=$(make_jwt alpha@example.com '' 1900000000)
+  bearer=$(make_jwt '' sub_alpha 1900000000)
+  other=$(make_jwt '' sub_other 1900000000)
+  export MOCK_REQUEST_LOG="$HOME/requests" MOCK_ROTATED_ID="$id" MOCK_ROTATED_ACCESS="${bearer}rotated"
+  start_home_mock rt_alpha
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%slive","refresh_token":"rt_live"}}\n' "$id" "$bearer" > "$CODEX_HOME/auth.json"
+  for saved in "$other" opaque; do
+    create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha "$saved" "$id"
+    if "$cli" refresh-tokens --force alpha >/dev/null 2>&1; then fail "accepted an unverified bearer"; fi
+    [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "rotated despite ambiguous live login"
+  done
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha "${bearer}old" "$id"
+  CODEX_AUTH_NOW=1780000000 "$cli" refresh-tokens alpha >/dev/null 2>&1 || fail "did not recognize fresh live bearer"
+  cmp -s "$auth" "$CODEX_HOME/auth.json" || fail "fresh live login did not heal snapshot"
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "rotated a fresh login"
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha "${bearer}old" "$id"
+  "$cli" refresh-tokens --force alpha >/dev/null 2>&1 || fail "did not use matching live bearer"
+  grep -q rotated_rt_live "$auth" || fail "snapshot did not receive the live rotation"
+  cmp -s "$auth" "$CODEX_HOME/auth.json" || fail "live rotation diverged from snapshot"
+  [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "expected one live rotation"
+
+  create_profile_fixture "$CODEX_HOME" beta beta@example.com acct_alpha "$beta_access" "$beta_id"
+  MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS="$beta_access" "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "blocked a different workspace user"
+  grep -q rotated_rt_beta "$profiles/beta/auth.json" || fail "did not rotate the other user's snapshot"
+  cmp -s "$auth" "$CODEX_HOME/auth.json" || fail "other user's refresh changed live login"
+)
 
 test_refresh_tokens_rejects_success_response_without_tokens() {
   # A 200 without replacement tokens must not stamp last_refresh or report a
@@ -3196,11 +3285,13 @@ main() {
   test_home_rejects_active_and_duplicate_logins_before_moving_anything
   test_home_add_updates_one_login_and_preserves_unmatched_logins
   test_home_add_keeps_a_verified_default_renewal
+  test_interrupted_add_installs_verified_home_renewal
   test_home_add_rolls_back_staging_failures
   test_pick_ranks_only_live_headroom_across_snapshots_and_homes
   test_cron_picker_includes_separate_homes
   test_home_refresh_touch_and_cron_stay_isolated
   test_home_refresh_preserves_unverified_rotations
+  test_home_refresh_releases_only_unsent_reservations
   test_list_and_refresh_distinguish_live_cached_and_failed_homes
   test_list_uses_only_the_homes_own_session_estimates
   test_home_usage_refresh_does_not_fall_back_to_default_login
@@ -3222,6 +3313,7 @@ main() {
   test_refresh_tokens_force_rotates_fresh_profiles
   test_refresh_tokens_records_revoked_refresh_token_as_issue
   test_refresh_tokens_uses_live_auth_chain_for_the_active_account
+  test_refresh_tokens_checks_legacy_snapshot_bearer
   test_refresh_tokens_rejects_success_response_without_tokens
   test_cron_run_preserves_rotation_error_across_usage_refresh
   test_add_device_auth_passes_flag_to_codex_login
