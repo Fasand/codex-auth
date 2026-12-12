@@ -502,6 +502,7 @@ test_help_mentions_refresh_alias_and_utc_flag() {
   assert_contains "$output" "touch <name>|--all"
   assert_contains "$output" "cron [list|setup|add|delete|run]"
   assert_contains "$output" "list [--utc] [--with-stats]"
+  assert_contains "$output" "--homes-only"
   assert_contains "$output" "current [--utc]"
 }
 
@@ -607,6 +608,7 @@ test_completion_lists_update_command() {
   assert_contains "$completion" "--utc"
   assert_contains "$completion" "--period"
   assert_contains "$completion" "--with-stats"
+  assert_contains "$completion" "--homes-only"
   assert_contains "$completion" "--recompute"
   assert_contains "$completion" "--time"
   assert_contains "$completion" "--schedule"
@@ -1247,8 +1249,17 @@ test_home_add_updates_one_login_and_preserves_unmatched_logins() (
 
 test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
   setup_home_profiles pick_pro
+  export MOCK_REQUEST_LOG="$HOME/requests"
   start_home_mock token_stale
+  local output
+  if output=$("$cli" pick --homes-only 2>/dev/null); then fail "pick accepted a snapshot without any homes"; fi
+  [[ -z "$output" ]] || fail "pick printed a name without any homes"
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "pick requested usage without any homes"
   "$cli" home beta >/dev/null
+  [[ "$("$cli" pick --homes-only --need weekly)" == beta ]] || fail "weekly pick should exclude the winning snapshot"
+  if output=$("$cli" pick --plan plus --homes-only 2>&1); then fail "pick fell back to a plus snapshot"; fi
+  assert_contains "$output" "No matching profile"
+  [[ ! -e "$profiles/alpha/usage.json" ]] || fail "homes-only refreshed a snapshot"
   create_profile_fixture "$CODEX_HOME" spent spent@example.com acct_spent pick_spent
   create_profile_fixture "$CODEX_HOME" stale stale@example.com acct_stale
   printf '%s\n' '{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":0},"secondary_window":{"used_percent":0}}}' > "$profiles/stale/usage.json"

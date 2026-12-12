@@ -58,8 +58,9 @@ Commands:
   home <name>... [--dry-run]
                             Move inactive snapshots into separate Codex homes
   env <name>                Print a shell-quoted CODEX_HOME assignment for a home
-  pick [--need 5h|weekly] [--plan pro|plus]
+  pick [--need 5h|weekly] [--plan pro|plus] [--homes-only]
                             Print the profile name with the most live headroom
+                            --homes-only skips snapshots before refreshing usage
   current [--utc]           Show the currently active auth profile or current auth summary
   save <name>               Save the current auth.json as a named profile
   switch [name]             Switch to a saved profile (interactive if name omitted)
@@ -2137,12 +2138,13 @@ PY
 }
 
 pick_command() {
-  local need="" plan="" name
-  local usage="Usage: codex-auth pick [--need 5h|weekly] [--plan pro|plus]"
+  local need="" plan="" homes_only=0 name
+  local usage="Usage: codex-auth pick [--need 5h|weekly] [--plan pro|plus] [--homes-only]"
   while (( $# )); do
     case "$1" in
       --need) [[ -z "$need" && ( ${2:-} == 5h || ${2:-} == weekly ) ]] || die "$usage"; need=$2 ;;
       --plan) [[ -z "$plan" && ( ${2:-} == pro || ${2:-} == plus ) ]] || die "$usage"; plan=$2 ;;
+      --homes-only) homes_only=1; shift; continue ;;
       *) die "$usage" ;;
     esac
     shift 2
@@ -2150,6 +2152,7 @@ pick_command() {
   acquire_auth_lock
   local -a candidates=()
   while IFS= read -r name; do
+    if (( homes_only )) && ! is_homed "$name"; then continue; fi
     if refresh_usage_for_profile "$name" >/dev/null; then
       candidates+=("$name")
     fi

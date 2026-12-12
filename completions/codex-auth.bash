@@ -43,7 +43,7 @@ _codex_auth_completion() {
         case "$prev" in
           --need) COMPREPLY=( $(compgen -W "5h weekly" -- "$cur") ) ;;
           --plan) COMPREPLY=( $(compgen -W "pro plus" -- "$cur") ) ;;
-          *) COMPREPLY=( $(compgen -W "--need --plan" -- "$cur") ) ;;
+          *) COMPREPLY=( $(compgen -W "--need --plan --homes-only" -- "$cur") ) ;;
         esac
         return 0
         ;;

@@ -6,7 +6,7 @@ Newest releases go at the top.
 
 - Move inactive profiles into separate Codex homes with `codex-auth home`. Use `codex-auth env <name>` to launch a session there. Refresh, touch and scheduled jobs use that home's single login directly.
 - `list` now checks live usage. Both `list` and `refresh-usage` show each home and distinguish live results, cached figures and failed lookups.
-- `pick` prints the profile with the most live 5-hour or weekly headroom, optionally filtered by plan.
+- `pick` prints the profile with the most live 5-hour or weekly headroom, optionally filtered by plan. Use `--homes-only` to skip snapshots before refreshing usage.
 
 ## 0.13.5 - 2026-12-04
 
