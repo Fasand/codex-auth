@@ -526,6 +526,8 @@ test_version_flag_reports_the_current_version() {
   local output
   output=$(bash "$ROOT_DIR/bin/codex-auth" --version)
   [[ "$output" == "$EXPECTED_VERSION" ]] || fail "expected version $EXPECTED_VERSION, got: $output"
+  [[ "$(cat "$ROOT_DIR/VERSION")" == "$EXPECTED_VERSION" ]] || fail "VERSION does not match the CLI"
+  assert_contains "$(cat "$ROOT_DIR/RELEASE_NOTES")" $'0.14.0\t'
 }
 
 test_dependency_check_reports_runtime_requirements() {
@@ -1094,7 +1096,7 @@ setup_home_profiles() {
 }
 
 start_home_mock() {
-  server_pid=$(start_mock_usage_server "$HOME/port" "${1:-}")
+  server_pid=$(start_mock_usage_server "$HOME/port" "${1:-}" "${2:-}")
   trap 'kill "$server_pid" 2>/dev/null || true' EXIT
   wait_for_file "$HOME/port" || fail "mock usage server did not start"
   local base_url="http://127.0.0.1:$(cat "$HOME/port")"
@@ -1134,6 +1136,35 @@ test_home_dry_run_env_idempotency_and_switch() (
   [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "switch changed the marker"
 )
 
+test_home_batch_dry_run_changes_nothing() (
+  setup_home_profiles
+  local name output
+  for name in masked personal encor; do
+    create_profile_fixture "$CODEX_HOME" "$name" "$name@example.invalid" "acct_$name"
+    cp "$profiles/$name/auth.json" "$HOME/$name.before"
+  done
+  output=$("$cli" home masked personal encor --dry-run)
+  for name in masked personal encor; do
+    assert_contains "$output" "Dry run: Move $profiles/$name/auth.json -> $homes/$name/auth.json"
+    [[ ! -L "$profiles/$name/auth.json" ]] || fail "dry run moved $name"
+    cmp -s "$profiles/$name/auth.json" "$HOME/$name.before" || fail "dry run changed $name"
+  done
+  [[ ! -e "$homes" && ! -e "$CODEX_HOME/accounts/auth.lock" ]] || fail "dry run created a home or lock"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "dry run changed active auth"
+)
+
+test_home_refuses_to_replace_an_existing_login() (
+  setup_home_profiles
+  local output
+  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  mkdir -p "$homes/gamma"
+  cp "$CODEX_HOME/auth.json" "$homes/gamma/auth.json"
+  if output=$("$cli" home beta gamma 2>&1); then fail "home overwrote a destination"; fi
+  assert_contains "$output" "refusing to overwrite"
+  cmp -s "$profiles/alpha/auth.json" "$homes/gamma/auth.json" || fail "existing login changed"
+  [[ ! -e "$homes/beta" && -f "$profiles/beta/auth.json" && ! -L "$profiles/beta/auth.json" ]] || fail "home partially migrated beta"
+)
+
 test_home_rejects_active_and_duplicate_logins_before_moving_anything() (
   setup_home_profiles
   local output
@@ -1145,6 +1176,29 @@ test_home_rejects_active_and_duplicate_logins_before_moving_anything() (
   if output=$("$cli" home beta 2>&1); then fail "home accepted a duplicate login"; fi
   assert_contains "$output" "also saved as 'other'"
   [[ ! -e "$homes" && ! -L "$profiles/beta/auth.json" ]] || fail "refused migration moved a profile"
+)
+
+test_home_add_updates_one_login_and_preserves_unmatched_logins() (
+  setup_home_profiles
+  local output auth="$homes/beta/auth.json"
+  "$cli" home beta >/dev/null
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' '[[ $1 == login ]] || exit 1' '[[ ${2:-} == status ]] || cp "$HOME/incoming" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  cp "$CODEX_HOME/auth.json" "$HOME/default.before"
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"fresh"}}' > "$HOME/incoming"
+  output=$("$cli" add another 2>&1)
+  assert_contains "$output" "already saved as 'beta'"
+  [[ ! -e "$profiles/another" && -L "$profiles/beta/auth.json" ]] || fail "add duplicated the home login"
+  cmp -s "$HOME/incoming" "$auth" || fail "add did not update beta"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "add changed the default login"
+  cp "$auth" "$HOME/beta.before"
+  printf '%s\n' '{"tokens":{"account_id":"acct_other","access_token":"other"}}' > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "add replaced an unrelated home"; fi
+  assert_contains "$output" "Login does not match"
+  cmp -s "$HOME/incoming" "$CODEX_HOME/accounts"/auth.json.unmatched.* || fail "lost unmatched login"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "lost default login"
+  cmp -s "$HOME/beta.before" "$auth" || fail "lost beta login"
 )
 
 test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
@@ -1159,6 +1213,20 @@ test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
   [[ "$("$cli" pick --plan plus --need 5h)" == alpha ]] || fail "plus pick accepted spent or stale usage"
   [[ "$("$cli" pick --need weekly --plan pro)" == beta ]] || fail "pro pick missed a home"
   cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "pick switched profiles"
+)
+
+test_cron_picker_includes_separate_homes() (
+  setup_home_profiles
+  "$cli" home beta >/dev/null
+  local stub_dir output
+  stub_dir=$(make_stub_codex_dir)
+  printf '%s\n' '#!/bin/bash' 'grep "^beta"' > "$stub_dir/fzf"
+  chmod +x "$stub_dir/fzf"
+  export PATH="$(make_fake_crontab_dir):$stub_dir:$PATH" CODEX_AUTH_FAKE_CRONTAB_FILE="$HOME/jobs"
+  export CODEX_AUTH_FORCE_FZF=1 CODEX_AUTH_DISABLE_WHIPTAIL=1
+  : > "$HOME/jobs"
+  output=$(printf '2\n\n09:05\n\n' | "$cli" cron setup 2>&1) || fail "cron home picker failed: $output"
+  assert_contains "$(cat "$HOME/jobs")" "# target: beta"
 )
 
 test_home_refresh_touch_and_cron_stay_isolated() (
@@ -1184,6 +1252,61 @@ test_home_refresh_touch_and_cron_stay_isolated() (
   [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "home operation changed the marker"
 )
 
+test_list_and_refresh_distinguish_live_cached_and_failed_homes() (
+  setup_home_profiles pick_pro
+  start_home_mock
+  local output alpha beta
+  "$cli" home beta >/dev/null
+  write_usage_error_fixture "$CODEX_HOME" beta "old usage error"
+  output=$("$cli" refresh-usage beta --utc 2>&1)
+  assert_contains "$output" "Refreshing 1/1: beta"
+  assert_contains "$output" "unavailable  snapshot"
+  assert_not_contains "$output" "old usage error"
+  [[ ! -e "$profiles/alpha/usage.json" ]] || fail "targeted refresh queried alpha"
+
+  output=$("$cli" list --utc)
+  assert_contains "$output" "HOME"
+  assert_contains "$output" "USAGE"
+  alpha=$(printf '%s\n' "$output" | grep 'alpha@example.com')
+  beta=$(printf '%s\n' "$output" | grep 'beta@example.com')
+  assert_contains "$alpha" "* alpha"
+  assert_contains "$alpha" "5h 84%"
+  [[ "$alpha" == *"live "*" snapshot" ]] || fail "expected live snapshot usage"
+  assert_contains "$beta" "5h 95%"
+  [[ "$beta" == *"live "*" $homes/beta" ]] || fail "expected live home usage"
+
+  cp "$profiles/beta/usage.json" "$HOME/cache"
+  output=$(CODEX_AUTH_USAGE_URL=http://127.0.0.1:9/usage "$cli" list)
+  beta=$(printf '%s\n' "$output" | grep 'beta@example.com')
+  assert_contains "$beta" "cached (failed)  $homes/beta"
+  assert_contains "$beta" "5h 95%"
+  cmp -s "$profiles/beta/usage.json" "$HOME/cache" || fail "offline list replaced cache"
+  if output=$(CODEX_AUTH_USAGE_URL=http://127.0.0.1:9/usage "$cli" refresh beta 2>&1); then
+    fail "offline refresh succeeded"
+  fi
+  assert_contains "$output" "cached (failed)  $homes/beta"
+  assert_contains "$output" "5h 95%"
+  assert_contains "$output" "Refresh issue: 1 profile"
+  output=$("$cli" list)
+  assert_not_contains "$output" "Refresh issue:"
+  assert_not_contains "$output" "cached"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "usage lookup switched profiles"
+)
+
+test_list_uses_only_the_homes_own_session_estimates() (
+  setup_home_profiles
+  start_home_mock "" token_beta
+  local now output
+  "$cli" home beta >/dev/null
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  write_session_rate_limit_rollout_fixture "$CODEX_HOME" "2026/12/12" rollout-default "$now" 1 2
+  write_session_rate_limit_rollout_fixture "$homes/beta" "2026/12/12" rollout-beta "$now" 25 30
+  output=$("$cli" list)
+  assert_contains "$output" "~75%"
+  assert_contains "$output" "~70%"
+  assert_not_contains "$output" "~99%"
+)
+
 test_home_usage_refresh_does_not_fall_back_to_default_login() (
   setup_home_profiles
   start_home_mock token_beta
@@ -1193,6 +1316,10 @@ test_home_usage_refresh_does_not_fall_back_to_default_login() (
   printf 'beta\n' > "$CODEX_HOME/accounts/current_profile"
   printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"separate"}}' > "$CODEX_HOME/auth.json"
   if output=$("$cli" refresh beta 2>&1); then fail "refresh used the default login after the home returned 401"; fi
+  assert_contains "$output" "token_expired"
+  assert_contains "$output" "unavailable (failed)  $homes/beta"
+  output=$("$cli" list)
+  assert_contains "$output" "unavailable (failed)  $homes/beta"
   assert_contains "$output" "token_expired"
   [[ -L "$profiles/beta/auth.json" ]] || fail "usage refresh replaced the home link"
   grep -q token_beta "$homes/beta/auth.json" || fail "usage refresh overwrote the home"
@@ -1997,6 +2124,10 @@ JSON
   wait_for_file "$port_file" || fail "mock usage server did not start"
   usage_url="http://127.0.0.1:$(cat "$port_file")/usage"
 
+  output=$(NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="$usage_url" /bin/bash "$ROOT_DIR/bin/codex-auth" list)
+  assert_contains "$output" "5h 84%"
+  grep -q token_beta "$home_dir/accounts/profiles/beta/auth.json" || fail "list synced a snapshot"
+
   output=$(TZ=Europe/Prague NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="$usage_url" /bin/bash "$ROOT_DIR/bin/codex-auth" refresh beta 2>&1)
   assert_contains "$output" "snapshot was stale — auto-synced from live Codex session"
   assert_contains "$output" "Refreshed beta"
@@ -2643,9 +2774,15 @@ main() {
   test_switch_never_saves_older_live_tokens_over_a_newer_snapshot
   test_switch_tells_apart_two_logins_in_one_workspace
   test_home_dry_run_env_idempotency_and_switch
+  test_home_batch_dry_run_changes_nothing
+  test_home_refuses_to_replace_an_existing_login
   test_home_rejects_active_and_duplicate_logins_before_moving_anything
+  test_home_add_updates_one_login_and_preserves_unmatched_logins
   test_pick_ranks_only_live_headroom_across_snapshots_and_homes
+  test_cron_picker_includes_separate_homes
   test_home_refresh_touch_and_cron_stay_isolated
+  test_list_and_refresh_distinguish_live_cached_and_failed_homes
+  test_list_uses_only_the_homes_own_session_estimates
   test_home_usage_refresh_does_not_fall_back_to_default_login
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path

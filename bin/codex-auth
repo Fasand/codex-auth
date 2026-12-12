@@ -270,9 +270,9 @@ list_profile_names() {
   # dotglob and never match . or ..; a hidden directory is a profile only with
   # a valid name and an auth.json (so .stfolder or ".work backup" are skipped).
   for dir in "$PROFILES_DIR"/[!.]* "$PROFILES_DIR"/.[!.]* "$PROFILES_DIR"/..?*; do
-    [[ -d "$dir" ]] || continue
+    [[ -d "$dir" && ${dir##*/} =~ ^[A-Za-z0-9._-]+$ ]] || continue
     case ${dir##*/} in
-      .*) [[ ${dir##*/} =~ ^[A-Za-z0-9._-]+$ && ( -f "$dir/auth.json" || -L "$dir/auth.json" ) ]] || continue ;;
+      .*) [[ -f "$dir/auth.json" || -L "$dir/auth.json" ]] || continue ;;
     esac
     basename "$dir"
   done | sort
@@ -774,19 +774,36 @@ PY
 
 profile_display_payload_json() {
   local profile_name=$1
+  local state=${6:-cached} home=snapshot
+  if is_homed "$profile_name"; then
+    home="$HOMES_DIR/$profile_name"
+  fi
   local meta_path=$2
   local usage_path=$3
   local active_name=${4:-}
   local use_utc=${5:-0}
-  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" <<'PY'
+  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" "$state" "$home" <<'PY'
 import datetime as dt
 import json
 import sys
 from pathlib import Path
 
-profile_name, meta_path, usage_path, active_name, use_utc = sys.argv[1:6]
-meta = json.loads(Path(meta_path).read_text()) if Path(meta_path).exists() else {}
-usage = json.loads(Path(usage_path).read_text()) if Path(usage_path).exists() else {}
+profile_name, meta_path, usage_path, active_name, use_utc, state, home = sys.argv[1:]
+
+
+def read_cache(path):
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+meta = read_cache(meta_path)
+usage = read_cache(usage_path)
+if state != 'live':
+    cached = 'cached' if usage.get('fetchedAt') or usage.get('derived') else 'unavailable'
+    state = cached + (' (failed)' if state == 'failed' else '')
 derived = usage.get('derived') or {}
 session = usage.get('session') or {}
 last_error = usage.get('lastRefreshError') or {}
@@ -925,6 +942,8 @@ else:
 payload = {
     'active': is_active,
     'profile': profile_name,
+    'home': home,
+    'usage': state,
     'email': meta.get('email') or '',
     'account': meta.get('accountId') or '',
     'plan': first_value(usage.get('plan_type'), session.get('plan_type')) or '',
@@ -1207,9 +1226,8 @@ refresh_progress_finish() {
   local total=$2
   local profile_name=$3
   local outcome=$4
-  local detail=${5:-}
   if [[ -t 2 ]]; then
-    if [[ "$outcome" == "ok" ]]; then
+    if [[ "$outcome" == live ]]; then
       printf '\rRefreshed  %d/%d %s %s\033[K' "$index" "$total" "$(refresh_progress_bar "$index" "$total")" "$profile_name" >&2
     else
       printf '\rFailed     %d/%d %s %s — see summary below\033[K' "$index" "$total" "$(refresh_progress_bar "$index" "$total")" "$profile_name" >&2
@@ -1217,7 +1235,7 @@ refresh_progress_finish() {
     return 0
   fi
 
-  if [[ "$outcome" == "ok" ]]; then
+  if [[ "$outcome" == live ]]; then
     note "Refreshed $profile_name"
   else
     note "Failed $profile_name"
@@ -1227,22 +1245,6 @@ refresh_progress_finish() {
 refresh_progress_clear() {
   [[ -t 2 ]] || return 0
   printf '\r\033[K' >&2
-}
-
-collect_refresh_targets() {
-  local target=${1:-}
-  local name
-  if [[ "$target" == "--all" ]]; then
-    while IFS= read -r name; do
-      [[ -n "$name" ]] || continue
-      printf '%s\n' "$name"
-    done < <(list_profile_names)
-    return 0
-  fi
-
-  validate_profile_name "$target"
-  [[ -d "$(profile_dir "$target")" ]] || die "Unknown profile '$target'"
-  printf '%s\n' "$target"
 }
 
 render_profile_table() {
@@ -1312,7 +1314,7 @@ for row in display_rows:
         row[cell_key] = f"{row.get(label_key) or ''} {value}".strip() if value else ''
 
 profile_plain_cells = [("* " if row.get('active') else "  ") + (row.get('profile') or '') for row in display_rows]
-headers = ['PROFILE', 'EMAIL', 'PLAN', 'LIMIT', 'RESET', 'LIMIT 2', 'RESET', 'RESETS LEFT', 'CHECKED']
+headers = ['PROFILE', 'EMAIL', 'PLAN', 'LIMIT', 'RESET', 'LIMIT 2', 'RESET', 'RESETS LEFT', 'CHECKED', 'USAGE', 'HOME']
 columns = [
     profile_plain_cells,
     [row.get('email') or '' for row in display_rows],
@@ -1323,6 +1325,8 @@ columns = [
     [row.get('weekly_reset') or '' for row in display_rows],
     [row.get('resets') or '' for row in display_rows],
     [row.get('checked') or '' for row in display_rows],
+    [row['usage'] for row in display_rows],
+    [row['home'] for row in display_rows],
 ]
 widths = []
 for header, values in zip(headers, columns):
@@ -1335,7 +1339,7 @@ def pad(value, width):
 
 def table_width():
     # Mirrors the fixed table layout without adding transient issue text to column widths.
-    return sum(widths) + 22
+    return sum(widths) + 26
 
 
 def issue_heading():
@@ -1352,19 +1356,9 @@ def issue_line(row):
 
 def render_row(index, header=False):
     row = display_rows[index] if not header else None
-    values = [
-        headers[0] if header else pad(profile_plain_cells[index], widths[0]),
-        headers[1] if header else pad(row.get('email') or '', widths[1]),
-        headers[2] if header else pad(row.get('plan') or '', widths[2]),
-        headers[3] if header else pad(row.get('five_hour_cell') or '', widths[3]),
-        headers[4] if header else pad(row.get('five_hour_reset') or '', widths[4]),
-        headers[5] if header else pad(row.get('weekly_cell') or '', widths[5]),
-        headers[6] if header else pad(row.get('weekly_reset') or '', widths[6]),
-        headers[7] if header else pad(row.get('resets') or '', widths[7]),
-        headers[8] if header else pad(row.get('checked') or '', widths[8]),
-    ]
+    cells = headers if header else [column[index] for column in columns]
+    values = [pad(value, width) for value, width in zip(cells, widths)]
     if header:
-        values = [pad(value, width) for value, width in zip(values, widths)]
         values = [paint(value, 'CODEX_AUTH_THEME_HEADER_STYLE') for value in values]
     else:
         values[0] = profile_cell(row) + (' ' * max(0, widths[0] - len(profile_plain_cells[index])))
@@ -1382,7 +1376,7 @@ def render_row(index, header=False):
             values[7] = paint(pad(row.get('resets') or '', widths[7]), 'CODEX_AUTH_THEME_PERCENT_OK_STYLE')
         if row.get('checked'):
             values[8] = paint(pad(row.get('checked') or '', widths[8]), 'CODEX_AUTH_THEME_DIM_STYLE')
-    return f"{values[0]}  {values[1]}  {values[2]} | {values[3]}  {values[4]} | {values[5]}  {values[6]} | {values[7]} | {values[8]}".rstrip()
+    return f"{values[0]}  {values[1]}  {values[2]} | {values[3]}  {values[4]} | {values[5]}  {values[6]} | {values[7]} | {values[8]}  {values[9]}  {values[10]}".rstrip()
 
 
 print(render_row(0, header=True))
@@ -2092,6 +2086,7 @@ home_command() {
   for name in "${names[@]}"; do
     auth=$(profile_auth_path "$name")
     [[ -f "$auth" ]] || die "Unknown profile '$name' or missing auth.json"
+    live_auth_matches_profile "$auth" "$(profile_meta_path "$name")" || die "Cannot verify the login for '$name'; home unchanged"
     if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; }; then
       die "Profile '$name' is active; switch to another snapshot before moving it"
     fi
@@ -2235,29 +2230,6 @@ save_profile() {
   note "Saved profile '$profile_name'"
 }
 
-list_profiles() {
-  ensure_dirs
-  local use_utc=${1:-0}
-  local include_stats=${2:-0}
-  local active_name names_found=0 name payload_file
-  active_name=$(find_matching_profile || true)
-  payload_file=$(mktemp)
-  while IFS= read -r name; do
-    [[ -n "$name" ]] || continue
-    names_found=1
-    profile_display_payload_json "$name" "$(profile_meta_path "$name")" "$(profile_usage_path "$name")" "$active_name" "$use_utc" >> "$payload_file"
-  done < <(list_profile_names)
-  if [[ $names_found -eq 1 ]]; then
-    render_profile_table "$payload_file"
-    if [[ $include_stats -eq 1 ]]; then
-      render_session_stats footer "$use_utc" 30d 31 0 || true
-    fi
-  else
-    note "No saved profiles in $PROFILES_DIR"
-  fi
-  rm -f "$payload_file"
-}
-
 show_current() {
   ensure_dirs
   require_auth_file
@@ -2313,12 +2285,13 @@ PY
 
 choose_profile_interactive() {
   local active_name=${1:-}
+  local action=${2:-switch}
   local entries_file use_fzf=0 name
   entries_file=$(mktemp)
   printf $'PROFILE\t  PROFILE                   EMAIL                             LIMIT     LIMIT 2\n' > "$entries_file"
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
-    is_homed "$name" && continue
+    if [[ "$action" == switch ]] && is_homed "$name"; then continue; fi
     profile_switch_row_tsv "$name" "$active_name" >> "$entries_file"
   done < <(list_profile_names)
   [[ $(wc -l < "$entries_file") -gt 1 ]] || die "No saved profiles to select"
@@ -2558,8 +2531,15 @@ add_profile() {
     local home_auth meta
     home_auth=$(profile_auth_path "$profile_name")
     meta=$(profile_meta_path "$profile_name")
-    live_auth_matches_profile "$AUTH_FILE" "$meta" || die "Login does not match '$profile_name'; home unchanged, new login left at $AUTH_FILE${stash:+, previous login at $stash}"
     chmod 600 "$AUTH_FILE"
+    if ! live_auth_matches_profile "$AUTH_FILE" "$meta"; then
+      # Don't strand the previous login in the stash that the next add reuses.
+      local unmatched
+      unmatched=$(mktemp "$ACCOUNTS_DIR/auth.json.unmatched.XXXXXX")
+      mv -f "$AUTH_FILE" "$unmatched"
+      [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
+      die "Login does not match '$profile_name'; home unchanged, new login kept at $unmatched"
+    fi
     mv -f "$AUTH_FILE" "$home_auth"
     [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
     ADD_STASH=""
@@ -2770,39 +2750,55 @@ remove_profile() {
 
 refresh_usage_command() {
   acquire_auth_lock
-  ensure_dirs
-  local target=${1:-}
+  local target=${1:---all}
   local use_utc=${2:-0}
   local include_stats=${3:-0}
-  local name error
+  local mode=${4:-refresh}
+  local name state active_name payload_file
   local index=0 total=0 failure_count=0
-  local -a targets=()
-  [[ -n "$target" ]] || target="--all"
+  local -a profiles=()
+  [[ "$target" == --all ]] || validate_profile_name "$target"
 
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
-    targets+=("$name")
-  done < <(collect_refresh_targets "$target")
-
-  total=${#targets[@]}
-  (( total > 0 )) || die "No saved profiles to refresh"
-
-  for name in "${targets[@]}"; do
-    index=$((index + 1))
-    refresh_progress_begin "$index" "$total" "$name"
-    error=""
-    if error=$(refresh_usage_for_profile "$name"); then
-      refresh_progress_finish "$index" "$total" "$name" "ok"
-      continue
+    profiles+=("$name")
+    if [[ "$target" == --all || "$target" == "$name" ]]; then
+      total=$((total + 1))
     fi
-    failure_count=$((failure_count + 1))
-    refresh_progress_finish "$index" "$total" "$name" "fail" "$error"
+  done < <(list_profile_names)
+  if (( total == 0 )); then
+    [[ "$target" == --all ]] || die "Unknown profile '$target'"
+    [[ "$mode" == list ]] || die "No saved profiles to refresh"
+    note "No saved profiles in $PROFILES_DIR"
+    return 0
+  fi
+
+  active_name=$(find_live_profile || true)
+  payload_file=$(mktemp)
+  for name in "${profiles[@]}"; do
+    state=cached
+    if [[ "$target" == --all || "$target" == "$name" ]]; then
+      index=$((index + 1))
+      [[ "$mode" == list ]] || refresh_progress_begin "$index" "$total" "$name"
+      if refresh_usage_for_profile "$name" "$mode" >/dev/null; then
+        state=live
+      else
+        state=failed
+        failure_count=$((failure_count + 1))
+      fi
+      [[ "$mode" == list ]] || refresh_progress_finish "$index" "$total" "$name" "$state"
+    fi
+    profile_display_payload_json "$name" "$(profile_meta_path "$name")" "$(profile_usage_path "$name")" "$active_name" "$use_utc" "$state" >> "$payload_file"
   done
 
-  refresh_progress_clear
-  list_profiles "$use_utc" "$include_stats"
+  [[ "$mode" == list ]] || refresh_progress_clear
+  render_profile_table "$payload_file"
+  rm -f "$payload_file"
+  if [[ $include_stats -eq 1 ]]; then
+    render_session_stats footer "$use_utc" 30d 31 0 || true
+  fi
 
-  if (( failure_count > 0 )); then
+  if [[ "$mode" != list ]] && (( failure_count > 0 )); then
     note "To repair a profile token, run: codex-auth add <profile>  (stashes live auth first; never use bare 'codex logout' to switch accounts)"
     return 1
   fi
@@ -4392,7 +4388,7 @@ cron_prompt_target() {
       printf '%s\n' "--all"
       ;;
     profile)
-      choose_profile_interactive "$(find_matching_profile || true)"
+      choose_profile_interactive "$(find_matching_profile || true)" cron
       ;;
     *)
       die "Invalid target selection"
@@ -4955,7 +4951,7 @@ main() {
         esac
         shift
       done
-      list_profiles "$list_use_utc" "$list_include_stats"
+      refresh_usage_command --all "$list_use_utc" "$list_include_stats" list
       ;;
     current)
       shift
@@ -4980,6 +4976,9 @@ main() {
       require_auth_file
       local other
       if other=$(login_saved_as_other "$1"); then
+        if is_homed "$other"; then
+          die "This login is already saved as '$other'. Use codex-auth env $other instead"
+        fi
         die "This login is already saved as '$other'. Update it with: codex-auth save $other (or rename it: codex-auth rename $other $1)"
       fi
       save_profile "$1"
