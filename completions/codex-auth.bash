@@ -9,6 +9,10 @@ _codex_auth_profile_names() {
     shopt -u failglob 2>/dev/null
     for d in "$profiles_dir"/[!.]* "$profiles_dir"/.[!.]* "$profiles_dir"/..?*; do
       [[ -d "$d" ]] || continue
+      case ${1:-} in
+        env) [[ -L "$d/auth.json" ]] || continue ;;
+        switch|save|rename|remove|rm|delete) [[ ! -L "$d/auth.json" ]] || continue ;;
+      esac
       case ${d##*/} in
         .*) [[ ${d##*/} =~ ^[A-Za-z0-9._-]+$ && -f "$d/auth.json" ]] || continue ;;
       esac
@@ -28,9 +32,23 @@ _codex_auth_completion() {
   prev="${COMP_WORDS[COMP_CWORD-1]:-}"
   first="${COMP_WORDS[1]:-}"
 
-  local commands="list current save switch add refresh-usage refresh reset refresh-tokens token-status touch cron stats statistics update rename remove rm delete help"
+  local commands="list home env pick current save switch add refresh-usage refresh reset refresh-tokens token-status touch cron stats statistics update rename remove rm delete help"
   local profiles
-  profiles="$(_codex_auth_profile_names | tr '\n' ' ')"
+  profiles="$(_codex_auth_profile_names "$first" | tr '\n' ' ')"
+
+  if (( COMP_CWORD > 1 )); then
+    case "$first" in
+      home) COMPREPLY=( $(compgen -W "--dry-run $profiles" -- "$cur") ); return 0 ;;
+      pick)
+        case "$prev" in
+          --need) COMPREPLY=( $(compgen -W "5h weekly" -- "$cur") ) ;;
+          --plan) COMPREPLY=( $(compgen -W "pro plus" -- "$cur") ) ;;
+          *) COMPREPLY=( $(compgen -W "--need --plan --homes-only" -- "$cur") ) ;;
+        esac
+        return 0
+        ;;
+    esac
+  fi
 
   if [[ "$first" == "cron" ]]; then
     local subcmd="${COMP_WORDS[2]:-}"
@@ -78,7 +96,7 @@ _codex_auth_completion() {
       COMPREPLY=( $(compgen -W "--device-auth $profiles" -- "$cur") )
       return 0
       ;;
-    save|switch|remove|rm|delete)
+    env|save|switch|remove|rm|delete)
       COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
       return 0
       ;;

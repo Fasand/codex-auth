@@ -2,11 +2,15 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.13.5"
+EXPECTED_VERSION="0.14.0"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
 export CODEX_AUTH_NO_UPDATE_CHECK=1
+# Unmocked lookups (including list's offline cache tests) must stay local.
+export CODEX_AUTH_USAGE_URL=http://127.0.0.1:9/usage
+export CODEX_AUTH_TOKEN_URL=http://127.0.0.1:9/oauth/token
+unset CODEX_AUTH_RESET_CREDITS_URL
 
 fail() {
   echo "FAIL: $*" >&2
@@ -131,7 +135,7 @@ create_profile_fixture() {
   local token=${5:-token_$profile_name}
   mkdir -p "$home_dir/accounts/profiles/$profile_name"
   cat > "$home_dir/accounts/profiles/$profile_name/auth.json" <<JSON
-{"tokens":{"access_token":"$token","refresh_token":"rt_$profile_name","account_id":"$account_id"}}
+{"tokens":{"access_token":"$token","refresh_token":"rt_$profile_name","account_id":"$account_id","id_token":"${6:-}"}}
 JSON
   cat > "$home_dir/accounts/profiles/$profile_name/meta.json" <<JSON
 {"profileName":"$profile_name","email":"$email","accountId":"$account_id"}
@@ -303,6 +307,7 @@ start_mock_usage_server() {
 import http.server
 import json
 import os
+import socket
 import socketserver
 import sys
 
@@ -358,6 +363,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         # /usage-unused: a 5h window nobody has used yet (reset = now + window).
         unused = self.path.endswith("/usage-unused")
+        if unused and os.environ.get("MOCK_SWAP_HOME"):
+            fixture = os.path.dirname(port_file)
+            os.replace(f"{fixture}/swap", f"{fixture}/.codex-homes/beta/auth.json")
+        if os.environ.get("MOCK_SWAP_DEFAULT"):
+            os.replace(os.environ["MOCK_SWAP_DEFAULT"], os.path.join(os.environ["CODEX_HOME"], "auth.json"))
         # MOCK_RESET_LAG=n: the n-th usage read after a consume shows the
         # windows reset (unset: the server never catches up).
         lag = os.environ.get("MOCK_RESET_LAG")
@@ -382,6 +392,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 },
             },
         }
+        if token.endswith(".pick_pro"):
+            body["plan_type"] = "pro"
+            body["rate_limit"]["primary_window"]["used_percent"] = 5
+            body["rate_limit"]["secondary_window"]["used_percent"] = 80
+        elif token == "pick_spent":
+            body["rate_limit"]["primary_window"]["used_percent"] = 0
+            body["rate_limit"]["secondary_window"]["used_percent"] = 100
         payload = json.dumps(body).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -414,11 +431,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             body = {}
         refresh_token = str(body.get("refresh_token") or "")
-        if refresh_token == "rt_empty":
-            payload = json.dumps({}).encode("utf-8")
+        if refresh_token == "rt_redirect":
+            self.send_response(302)
+            self.send_header("Location", refused_url)
+            self.end_headers()
+            return
+        if refresh_token == "rt_interrupted":
+            import hashlib
+            from pathlib import Path
+            home = Path.home() / ".codex-homes/beta"
+            record = home / ("auth.json.rotated." + hashlib.sha256(refresh_token.encode()).hexdigest())
+            if not record.is_file():
+                self.send_error(500, "Missing reservation")
+                return
+        if refresh_token in ("rt_empty", "rt_partial", "rt_interrupted"):
+            payload = b'{"refresh_token":"rotated_rt_partial"}' if refresh_token == "rt_partial" else b'{}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Length", str(len(payload) + (refresh_token == "rt_interrupted")))
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -429,10 +459,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }).encode("utf-8")
             self.send_response(401)
         else:
+            rotated_access = os.environ.get("MOCK_ROTATED_ID", "") + f"rotated_access_for_{refresh_token}"
             payload = json.dumps({
-                "id_token": "rotated_id",
-                "access_token": f"rotated_access_for_{refresh_token}",
-                "refresh_token": f"rotated_{refresh_token}",
+                "id_token": os.environ.get("MOCK_ROTATED_ID", "rotated_id"),
+                "access_token": os.environ.get("MOCK_ROTATED_ACCESS", rotated_access),
+                "refresh_token": "x" * 524288 if refresh_token == "rt_write" else f"rotated_{refresh_token}",
             }).encode("utf-8")
             self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -441,9 +472,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def log_message(self, format, *args):
-        return
+        if os.environ.get("MOCK_REQUEST_LOG"):
+            with open(os.environ["MOCK_REQUEST_LOG"], "a") as log:
+                print(self.command, self.path, file=log)
 
-with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+with socket.socket() as refused, socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+    # Keep the mock refusal address separate from any listening server.
+    refused.bind(("127.0.0.1", 0))
+    refused_url = f"http://127.0.0.1:{refused.getsockname()[1]}/oauth/token"
+    with open(port_file + ".refused", "w", encoding="utf-8") as fh:
+        fh.write(refused_url)
     with open(port_file, "w", encoding="utf-8") as fh:
         fh.write(str(httpd.server_address[1]))
     httpd.serve_forever()
@@ -486,6 +524,7 @@ test_help_mentions_refresh_alias_and_utc_flag() {
   assert_contains "$output" "touch <name>|--all"
   assert_contains "$output" "cron [list|setup|add|delete|run]"
   assert_contains "$output" "list [--utc] [--with-stats]"
+  assert_contains "$output" "--homes-only"
   assert_contains "$output" "current [--utc]"
 }
 
@@ -507,14 +546,16 @@ test_readme_documents_installing_a_specific_tagged_version() {
   local readme
   readme=$(cat "$ROOT_DIR/README.md")
   assert_contains "$readme" "Install a specific tagged version"
-  assert_contains "$readme" "https://raw.githubusercontent.com/Fasand/codex-auth/0.11.0/install.sh"
-  assert_contains "$readme" "--from https://raw.githubusercontent.com/Fasand/codex-auth/0.11.0"
+  assert_contains "$readme" "https://raw.githubusercontent.com/Fasand/codex-auth/0.13.0/install.sh"
+  assert_contains "$readme" "--from https://raw.githubusercontent.com/Fasand/codex-auth/0.13.0"
 }
 
 test_version_flag_reports_the_current_version() {
   local output
   output=$(bash "$ROOT_DIR/bin/codex-auth" --version)
   [[ "$output" == "$EXPECTED_VERSION" ]] || fail "expected version $EXPECTED_VERSION, got: $output"
+  [[ "$(cat "$ROOT_DIR/VERSION")" == "$EXPECTED_VERSION" ]] || fail "VERSION does not match the CLI"
+  assert_contains "$(cat "$ROOT_DIR/RELEASE_NOTES")" $'0.14.0\t'
 }
 
 test_dependency_check_reports_runtime_requirements() {
@@ -561,7 +602,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-04"
+  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-12"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -589,6 +630,7 @@ test_completion_lists_update_command() {
   assert_contains "$completion" "--utc"
   assert_contains "$completion" "--period"
   assert_contains "$completion" "--with-stats"
+  assert_contains "$completion" "--homes-only"
   assert_contains "$completion" "--recompute"
   assert_contains "$completion" "--time"
   assert_contains "$completion" "--schedule"
@@ -849,6 +891,9 @@ make_rotating_touch_codex() {
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "exec" ]]; then
+  if [[ -n "${TOUCH_HOME_LOG:-}" ]]; then
+    printf '%s\n' "$CODEX_HOME" >> "$TOUCH_HOME_LOG"
+  fi
   python3 -I -S - "$CODEX_HOME/auth.json" <<'PY'
 import json
 import sys
@@ -857,7 +902,7 @@ path = Path(sys.argv[1])
 obj = json.loads(path.read_text())
 tokens = obj.setdefault("tokens", {})
 tokens["refresh_token"] = "rt_touched_" + tokens.get("account_id", "unknown")
-tokens["access_token"] = "at_touched_" + tokens.get("account_id", "unknown")
+tokens["access_token"] = tokens.get("id_token", "") + "at_touched_" + tokens.get("account_id", "unknown")
 path.write_text(json.dumps(obj), encoding="utf-8")
 PY
   # Interrupts come after the rotation, so the test can check it survives.
@@ -1065,6 +1110,695 @@ JSON
   assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_live"
   assert_contains "$(cat "$home_dir/auth.json")" "acct_beta"
 }
+
+# Each home test runs in a subshell: the destination uses HOME, not CODEX_HOME.
+setup_home_profiles() {
+  local tmpdir=${TMPDIR:-/tmp}
+  HOME=$(mktemp -d "${tmpdir%/}/profile homes.XXXXXX")
+  export HOME CODEX_HOME="$HOME/custom" NO_COLOR=1
+  cli="$ROOT_DIR/bin/codex-auth"
+  profiles="$CODEX_HOME/accounts/profiles"
+  homes="$HOME/.codex-homes"
+  local alpha_id
+  alpha_id=$(make_jwt alpha@example.com sub_alpha 1900000000)
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha "${alpha_id}token_alpha" "$alpha_id"
+  beta_id=$(make_jwt beta@example.com sub_beta 1900000000)
+  # Put the mock's routing label in the synthetic JWT's signature slot.
+  beta_access="${beta_id}${1:-token_beta}"
+  create_profile_fixture "$CODEX_HOME" beta beta@example.com acct_beta "$beta_access" "$beta_id"
+  cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+  printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
+}
+
+start_home_mock() {
+  server_pid=$(start_mock_usage_server "$HOME/port" "${1:-}" "${2:-}")
+  trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+  wait_for_file "$HOME/port" || fail "mock usage server did not start"
+  local base_url="http://127.0.0.1:$(cat "$HOME/port")"
+  export CODEX_AUTH_USAGE_URL="$base_url/usage" CODEX_AUTH_TOKEN_URL="$base_url/oauth/token"
+}
+
+test_home_dry_run_env_idempotency_and_switch() (
+  setup_home_profiles
+  local src="$profiles/beta/auth.json" dst="$homes/beta/auth.json" output entry
+  cp "$src" "$HOME/before"
+  mkdir "$CODEX_HOME/sessions"
+  output=$("$cli" home beta --dry-run)
+  assert_contains "$output" "Dry run: Move $src -> $dst"
+  [[ ! -e "$homes" && ! -L "$src" && ! -e "$CODEX_HOME/accounts/auth.lock" ]] || fail "dry run changed the filesystem"
+  cmp -s "$HOME/before" "$src" || fail "dry run changed the snapshot"
+  if output=$("$cli" env beta 2>&1); then fail "env accepted an unmoved profile"; fi
+  assert_contains "$output" "has no home"
+
+  "$cli" home beta >/dev/null
+  [[ "$(readlink "$src")" == "$dst" && ! -L "$dst" ]] || fail "expected a link to the home, not a second snapshot"
+  cmp -s "$HOME/before" "$dst" || fail "migration changed the snapshot"
+  for entry in config.toml AGENTS.md skills prompts rules hooks.json; do
+    [[ "$(readlink "$homes/beta/$entry")" == "$CODEX_HOME/$entry" ]] || fail "wrong shared link: $entry"
+  done
+  [[ ! -L "$homes/beta/sessions" ]] || fail "home must not share sessions"
+  [[ "$("$cli" env beta)" == "CODEX_HOME='$homes/beta'" ]] || fail "env must print just the quoted assignment"
+  mkdir -p "$homes/beta/sessions"
+  : > "$homes/beta/sessions/local"
+  output=$("$cli" home beta)
+  assert_contains "$output" "Already homed"
+  [[ -f "$homes/beta/sessions/local" && -L "$src" ]] || fail "repeat migration disturbed the home"
+
+  if output=$("$cli" switch beta 2>&1); then fail "switch accepted a homed profile"; fi
+  assert_contains "$output" "codex-auth env beta"
+  cmp -s "$HOME/before" "$dst" || fail "repeat migration or switch changed the home"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "switch replaced active auth"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "switch changed the marker"
+)
+
+test_home_batch_dry_run_changes_nothing() (
+  setup_home_profiles
+  local name output
+  for name in masked personal encor; do
+    create_profile_fixture_with_jwts "$CODEX_HOME" "$name" "$name@example.invalid" "acct_$name" 1900000000 1900000000
+    cp "$profiles/$name/auth.json" "$HOME/$name.before"
+  done
+  output=$("$cli" home masked personal encor --dry-run)
+  for name in masked personal encor; do
+    assert_contains "$output" "Dry run: Move $profiles/$name/auth.json -> $homes/$name/auth.json"
+    [[ ! -L "$profiles/$name/auth.json" ]] || fail "dry run moved $name"
+    cmp -s "$profiles/$name/auth.json" "$HOME/$name.before" || fail "dry run changed $name"
+  done
+  [[ ! -e "$homes" && ! -e "$CODEX_HOME/accounts/auth.lock" ]] || fail "dry run created a home or lock"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "dry run changed active auth"
+)
+
+test_home_refuses_to_replace_an_existing_login() (
+  setup_home_profiles
+  local output
+  create_profile_fixture_with_jwts "$CODEX_HOME" gamma gamma@example.com acct_gamma 1900000000 1900000000
+  mkdir -p "$homes/gamma"
+  cp "$CODEX_HOME/auth.json" "$homes/gamma/auth.json"
+  if output=$("$cli" home beta gamma 2>&1); then fail "home overwrote a destination"; fi
+  assert_contains "$output" "refusing to overwrite"
+  cmp -s "$profiles/alpha/auth.json" "$homes/gamma/auth.json" || fail "existing login changed"
+  [[ ! -e "$homes/beta" && -f "$profiles/beta/auth.json" && ! -L "$profiles/beta/auth.json" ]] || fail "home partially migrated beta"
+)
+
+test_home_preflights_destination_directories() (
+  setup_home_profiles
+  local output
+  create_profile_fixture_with_jwts "$CODEX_HOME" gamma gamma@example.com acct_gamma 1900000000 1900000000
+  : > "$homes"
+  if output=$("$cli" home beta --dry-run 2>&1); then fail "accepted a file as the homes root"; fi
+  assert_contains "$output" "not a directory: $homes"
+  mv "$homes" "$HOME/file"
+  mkdir "$homes"
+  mv "$HOME/file" "$homes/gamma"
+  if output=$("$cli" home beta gamma 2>&1); then fail "accepted a file as gamma's home"; fi
+  assert_contains "$output" "not a directory: $homes/gamma"
+  assert_not_contains "$output" "Move "
+  [[ ! -e "$homes/beta" && ! -L "$profiles/beta/auth.json" ]] || fail "batch partially migrated beta"
+)
+
+test_home_rejects_cross_device_dry_run() (
+  setup_home_profiles
+  local output
+  # /dev is a separate mount on Linux and macOS. Only stat it, never write.
+  python3 -I -S -c 'import os, sys; sys.exit(os.stat("/dev").st_dev == os.stat(sys.argv[1]).st_dev)' "$profiles" || return 0
+  if output=$(HOME=/dev "$cli" home beta --dry-run 2>&1); then fail "planned a cross-device move"; fi
+  assert_contains "$output" "same filesystem"
+  assert_not_contains "$output" "Move "
+  [[ -f "$profiles/beta/auth.json" && ! -L "$profiles/beta/auth.json" ]] || fail "dry run moved beta"
+)
+
+test_home_probes_hard_links_for_the_whole_batch() (
+  setup_home_profiles
+  local output name
+  create_profile_fixture_with_jwts "$CODEX_HOME" gamma gamma@example.com acct_gamma 1900000000 1900000000
+  # Simulate a second mount with identical st_dev, without mounting anything.
+  export REAL_PYTHON=$(command -v python3)
+  cat > "$HOME/python3" <<'SCRIPT'
+#!/bin/bash
+if [[ ${7:-} != "$HOME/.codex-homes" ]]; then exec "$REAL_PYTHON" "$@"; fi
+{
+  cat <<'PY'
+import errno, os
+from pathlib import Path
+file_mount = os.environ.get('MOCK_FILE_MOUNT')
+read_text = Path.read_text
+def fdinfo(path):
+    if file_mount and path.parent == Path('/proc/self/fdinfo'):
+        if os.readlink('/proc/self/fd/' + path.name).endswith('/gamma/auth.json'):
+            return 'mnt_id:\t-1\n'
+    return read_text(path)
+Path.read_text = fdinfo
+real_link = os.link
+def probe(src, dst):
+    assert not os.stat(src).st_size, 'preflight must not link a login'
+    if not file_mount and os.path.basename(os.path.dirname(dst)) == 'gamma':
+        raise OSError(errno.EXDEV, 'mock cross-mount link')
+    return real_link(src, dst)
+os.link = probe
+PY
+  cat
+} | "$REAL_PYTHON" "$@"
+SCRIPT
+  chmod +x "$HOME/python3"
+  export PATH="$HOME:$PATH"
+  "$cli" home beta gamma --dry-run >/dev/null
+  [[ ! -e "$homes" ]] || fail "dry run probed the filesystem"
+  if output=$("$cli" home beta gamma 2>&1); then fail "accepted an unsupported hard link"; fi
+  [[ "$output" == *"mock cross-mount link"* ]] || fail "unexpected preflight error: $output"
+  assert_not_contains "$output" "Move "
+  if [[ $(uname) == Linux ]]; then
+    if output=$(MOCK_FILE_MOUNT=1 "$cli" home beta gamma 2>&1); then fail "accepted a mounted snapshot"; fi
+    assert_contains "$output" "gamma/auth.json is a mount point"
+    assert_not_contains "$output" "Move "
+  fi
+  for name in beta gamma; do
+    [[ -f "$profiles/$name/auth.json" && ! -L "$profiles/$name/auth.json" ]] || fail "converted $name"
+    [[ -z $(ls -A "$homes/$name") ]] || fail "left staged files in $name"
+  done
+)
+
+test_home_rejects_active_and_duplicate_logins_before_moving_anything() (
+  setup_home_profiles
+  local output
+  # Different bytes, same login. Neither refusal may partially migrate beta.
+  printf '%s\n' '{"tokens":{"account_id":"acct_alpha","access_token":"rotated"}}' > "$CODEX_HOME/auth.json"
+  if output=$("$cli" home beta alpha 2>&1); then fail "home accepted the active login"; fi
+  assert_contains "$output" "'alpha' is active"
+  create_profile_fixture "$CODEX_HOME" other beta@example.com acct_beta
+  if output=$("$cli" home beta 2>&1); then fail "home accepted a duplicate login"; fi
+  assert_contains "$output" "also saved as 'other'"
+  [[ ! -e "$homes" && ! -L "$profiles/beta/auth.json" ]] || fail "refused migration moved a profile"
+)
+
+test_home_add_updates_one_login_and_preserves_unmatched_logins() (
+  setup_home_profiles
+  local output auth="$homes/beta/auth.json"
+  "$cli" home beta >/dev/null
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' '[[ $1 == login ]] || exit 1' '[[ ${2:-} == status ]] || cp "$HOME/incoming" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  cp "$CODEX_HOME/auth.json" "$HOME/default.before"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%sfresh","id_token":"%s"}}\n' "$beta_id" "$beta_id" > "$HOME/incoming"
+  output=$("$cli" add another 2>&1)
+  assert_contains "$output" "already saved as 'beta'"
+  [[ ! -e "$profiles/another" && -L "$profiles/beta/auth.json" ]] || fail "add duplicated the home login"
+  cmp -s "$HOME/incoming" "$auth" || fail "add did not update beta"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "add changed the default login"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt '' sub_beta 1900000000)" > "$HOME/incoming"
+  output=$("$cli" add beta 2>&1) || fail "add rejected a matching subject"
+  cmp -s "$HOME/incoming" "$auth" || fail "add did not renew beta"
+  grep -q 'beta@example.com' "$profiles/beta/meta.json" || fail "renewal lost saved email"
+  cp "$auth" "$HOME/beta.before"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt '' sub_other 1900000000)" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "add replaced an unrelated home"; fi
+  assert_contains "$output" "Login does not match"
+  cmp -s "$HOME/incoming" "$CODEX_HOME"/auth.json.unmatched.* || fail "lost unmatched login"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "lost default login"
+  cmp -s "$HOME/beta.before" "$auth" || fail "lost beta login"
+
+  # A named home must not redirect to another snapshot, even on an exact match.
+  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  cp "$profiles/gamma/auth.json" "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "add redirected a named home to gamma"; fi
+  assert_contains "$output" "Login does not match 'beta'"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost redirected login"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "redirect changed default login"
+  cmp -s "$HOME/beta.before" "$auth" || fail "redirect changed beta"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "redirect changed marker"
+
+  # Fail only the final installation, even when the suite runs as root.
+  printf '%s\n' '#!/bin/bash' '[[ ${!#} != "$HOME/.codex-homes/beta/auth.json" ]] || exit 1' 'exec /bin/mv "$@"' > "$HOME/mv"
+  chmod +x "$HOME/mv"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%snewer","id_token":"%s"}}\n' "$beta_id" "$beta_id" > "$HOME/incoming"
+  if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored failed installation"; fi
+  assert_contains "$output" "Could not update home"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost login after failed installation"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "failed installation changed default login"
+  cmp -s "$HOME/beta.before" "$auth" || fail "failed installation changed beta"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "failed installation changed marker"
+)
+
+test_home_add_keeps_a_verified_default_renewal() (
+  setup_home_profiles
+  local output auth="$homes/beta/auth.json" marker="$CODEX_HOME/accounts/current_profile"
+  "$cli" home beta >/dev/null
+  cp "$auth" "$HOME/before"
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' '[[ ${2:-} == status ]] || cp "$HOME/incoming" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  printf 'stale\n' > "$marker"
+  # A verified renewal wins over its exact stash even when the clock went backwards.
+  sed 's/^{/{"last_refresh":"2026-12-12T10:00:00Z",/' "$CODEX_HOME/auth.json" > "$profiles/alpha/auth.json"
+  cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+  sed 's/rt_alpha/renewed/;s/10:00:00/09:00:00/' "$CODEX_HOME/auth.json" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "reported success for the wrong home"; fi
+  assert_contains "$output" "renewed default login"
+  cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "restored invalidated default"
+  cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "left alpha stale"
+
+  printf '%s\n' '{"tokens":{"account_id":"acct_alpha","access_token":"other"}}' > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "accepted workspace-only renewal"; fi
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost unmatched workspace login"
+  grep -q renewed "$CODEX_HOME/auth.json" || fail "replaced verified default"
+  cmp -s "$CODEX_HOME/auth.json" "$profiles/alpha/auth.json" || fail "changed alpha"
+  cmp -s "$HOME/before" "$auth" || fail "changed requested home"
+  [[ $(cat "$marker") == stale ]] || fail "changed marker"
+)
+
+test_interrupted_add_installs_verified_home_renewal() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json" output
+  "$cli" home beta >/dev/null
+  cp "$CODEX_HOME/auth.json" "$HOME/default.before"
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex" MOCK_ROTATED_ID="$beta_id" MOCK_REQUEST_LOG="$HOME/requests"
+  printf '%s\n' '#!/bin/bash' 'cp "$HOME/incoming" "$CODEX_HOME/auth.json"' 'kill -TERM "$PPID"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  start_home_mock rt_beta
+  # A verified but incomplete renewal must not leave the old chain usable.
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s","refresh_token":"rt_incomplete"}}\n' "$beta_id" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "incomplete add reported success"; fi
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost incomplete renewal"
+  if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "accepted spent home login"; fi
+  assert_contains "$output" "already spent"
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "sent spent home login"
+
+  sed 's/rt_beta/rt_renewed/' "$auth" > "$HOME/incoming"
+  if "$cli" add beta >/dev/null 2>&1; then fail "interrupted add reported success"; fi
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "interruption changed default"
+  cmp -s "$HOME/incoming" "$auth" || fail "interruption left a spent home login"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "could not refresh renewed home"
+  grep -q rotated_rt_renewed "$auth" || fail "did not use the renewed login"
+)
+
+test_home_add_rolls_back_staging_failures() (
+  setup_home_profiles
+  local output auth="$homes/beta/auth.json"
+  "$cli" home beta >/dev/null
+  cp "$auth" "$HOME/beta.before"
+  cp "$CODEX_HOME/auth.json" "$HOME/default.before"
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' '[[ ${2:-} == status ]] || { touch "$HOME/started"; cp "$HOME/incoming" "$CODEX_HOME/auth.json"; }' > "$CODEX_AUTH_CODEX_BIN"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$beta_id" > "$HOME/incoming"
+  printf '%s\n' '#!/bin/bash' '[[ $* != *auth.json.unmatched.* ]] || exit 1' 'exec /usr/bin/mktemp "$@"' > "$HOME/mktemp"
+  chmod +x "$CODEX_AUTH_CODEX_BIN" "$HOME/mktemp"
+  if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored allocation failure"; fi
+  [[ ! -e "$HOME/started" ]] || fail "login started before staging was reserved"
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "allocation failure changed default"
+
+  mv "$HOME/mktemp" "$HOME/unused"
+  printf '%s\n' '#!/bin/bash' 'if [[ ${!#} == *auth.json.unmatched.* ]]; then echo partial > "${!#}"; exit 1; fi' 'exec /bin/mv "$@"' > "$HOME/mv"
+  printf '%s\n' '#!/bin/bash' '[[ $* != *auth.json.unmatched.* && ${!#} != *auth.json.pre-add ]] || exit 1' 'exec /bin/cp "$@"' > "$HOME/cp"
+  chmod +x "$HOME/mv" "$HOME/cp"
+  if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored staging failure"; fi
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "staging failure changed default"
+  cmp -s "$HOME/beta.before" "$auth" || fail "staging failure changed beta"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "staging failure lost incoming login"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "staging failure changed marker"
+
+  # Interrupt after login has written auth.json, before the status check.
+  printf '%s\n' '#!/bin/bash' 'cp "$HOME/incoming" "$CODEX_HOME/auth.json"' 'kill -TERM "$PPID"' > "$CODEX_AUTH_CODEX_BIN"
+  if output=$("$cli" add beta 2>&1); then fail "add ignored interrupted login"; fi
+  cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "interruption changed default"
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "interruption lost incoming login"
+
+  # A byte-matched legacy snapshot may only have workspace metadata.
+  printf '{"accountId":"acct_alpha"}\n' > "$profiles/alpha/meta.json"
+  sed 's/rt_alpha/renewed/' "$HOME/default.before" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "interrupted renewal reported success"; fi
+  cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "interruption restored a spent default"
+  cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "interruption left alpha stale"
+  grep -q sub_alpha "$profiles/alpha/meta.json" || fail "renewal did not rebuild legacy metadata"
+  cmp -s "$HOME/beta.before" "$auth" || fail "interruption replaced beta"
+  [[ ! -e "$CODEX_HOME/auth.json.pre-add" ]] || fail "left a spent stash"
+
+  # The ID token has only email; both bearers independently identify alpha by subject.
+  local id bearer
+  id=$(make_jwt alpha@example.com '' 1900000000)
+  bearer=$(make_jwt '' sub_alpha 1900000000)
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%sold","refresh_token":"spent"}}\n' "$id" "$bearer" > "$CODEX_HOME/auth.json"
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%snew","refresh_token":"fresh"}}\n' "$id" "$bearer" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "interrupted bearer renewal reported success"; fi
+  cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "matching bearer restored a spent default"
+  cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "matching bearer left alpha stale"
+
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%sother"}}\n' "$(make_jwt other@example.com '' 1900000000)" "$bearer" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "accepted conflicting ID"; fi
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "matching bearer masked a conflicting ID"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "conflicting ID replaced default"
+
+  # The new bearer shares only email with the new ID. The ID must also match the old subject.
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%snew"}}\n' "$id" "$id" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "accepted partial bridge"; fi
+  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "email alone replaced the stashed bearer"
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%snew","refresh_token":"linked"}}\n' "$(make_jwt alpha@example.com sub_alpha 1900000000)" "$id" > "$HOME/incoming"
+  if output=$("$cli" add beta 2>&1); then fail "interrupted linked renewal reported success"; fi
+  cmp -s "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "linked renewal restored a spent default"
+  cmp -s "$HOME/incoming" "$profiles/alpha/auth.json" || fail "linked renewal left alpha stale"
+  cmp -s "$HOME/beta.before" "$auth" || fail "linked renewal replaced beta"
+)
+
+test_pick_ranks_only_live_headroom_across_snapshots_and_homes() (
+  setup_home_profiles pick_pro
+  export MOCK_REQUEST_LOG="$HOME/requests"
+  start_home_mock token_stale
+  local output
+  if output=$("$cli" pick --homes-only 2>/dev/null); then fail "pick accepted a snapshot without any homes"; fi
+  [[ -z "$output" ]] || fail "pick printed a name without any homes"
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "pick requested usage without any homes"
+  "$cli" home beta >/dev/null
+  [[ "$("$cli" pick --homes-only --need weekly)" == beta ]] || fail "weekly pick should exclude the winning snapshot"
+  if output=$("$cli" pick --plan plus --homes-only 2>&1); then fail "pick fell back to a plus snapshot"; fi
+  assert_contains "$output" "No matching profile"
+  [[ ! -e "$profiles/alpha/usage.json" ]] || fail "homes-only refreshed a snapshot"
+  create_profile_fixture "$CODEX_HOME" spent spent@example.com acct_spent pick_spent
+  create_profile_fixture "$CODEX_HOME" stale stale@example.com acct_stale
+  printf '%s\n' '{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":0},"secondary_window":{"used_percent":0}}}' > "$profiles/stale/usage.json"
+  [[ "$("$cli" pick)" == beta ]] || fail "default pick should choose the best live 5h window"
+  [[ "$("$cli" pick --need weekly)" == alpha ]] || fail "weekly pick used the wrong window"
+  [[ "$("$cli" pick --plan plus --need 5h)" == alpha ]] || fail "plus pick accepted spent or stale usage"
+  [[ "$("$cli" pick --need weekly --plan pro)" == beta ]] || fail "pro pick missed a home"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "pick switched profiles"
+)
+
+test_cron_picker_includes_separate_homes() (
+  setup_home_profiles
+  "$cli" home beta >/dev/null
+  local stub_dir output
+  stub_dir=$(make_stub_codex_dir)
+  printf '%s\n' '#!/bin/bash' 'grep "^beta"' > "$stub_dir/fzf"
+  chmod +x "$stub_dir/fzf"
+  export PATH="$(make_fake_crontab_dir):$stub_dir:$PATH" CODEX_AUTH_FAKE_CRONTAB_FILE="$HOME/jobs"
+  export CODEX_AUTH_FORCE_FZF=1 CODEX_AUTH_DISABLE_WHIPTAIL=1
+  : > "$HOME/jobs"
+  output=$(printf '2\n\n09:05\n\n' | "$cli" cron setup 2>&1) || fail "cron home picker failed: $output"
+  assert_contains "$(cat "$HOME/jobs")" "# target: beta"
+)
+
+test_home_refresh_touch_and_cron_stay_isolated() (
+  setup_home_profiles
+  export MOCK_ROTATED_ID="$(make_jwt beta@example.com sub_beta 1781432921)"
+  start_home_mock separate
+  local auth="$homes/beta/auth.json" stub_dir output
+  stub_dir=$(make_rotating_touch_codex)
+  export CODEX_AUTH_CODEX_BIN="$stub_dir/codex" TOUCH_HOME_LOG="$HOME/exec-home"
+  "$cli" home beta >/dev/null
+  # Even a later login to the same account has its own independent chain.
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta","refresh_token":"rt_separate","access_token":"separate"}}' > "$CODEX_HOME/auth.json"
+  cp "$CODEX_HOME/auth.json" "$HOME/before"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "home refresh failed"
+  grep -q rotated_rt_beta "$auth" || fail "refresh did not rotate the home chain"
+  "$cli" touch beta >/dev/null 2>&1 || fail "home touch failed"
+  grep -q rt_touched_acct_beta "$auth" || fail "touch did not write to the home"
+  output=$("$cli" cron run home-test beta 2>&1) || fail "home cron run failed: $output"
+  grep -q rotated_rt_touched_acct_beta "$auth" || fail "cron did not rotate the touched chain"
+  grep -q '"source": "live"' "$profiles/beta/usage.json" || fail "cron did not record mock usage"
+  [[ "$(cat "$TOUCH_HOME_LOG")" == "$homes/beta" ]] || fail "expected exactly one exec in beta's home"
+  [[ "$(readlink "$profiles/beta/auth.json")" == "$auth" ]] || fail "rotation replaced the home link"
+  cmp -s "$HOME/before" "$CODEX_HOME/auth.json" || fail "home operation changed default auth"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "home operation changed the marker"
+)
+
+test_home_refresh_releases_only_unsent_reservations() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json" output
+  "$cli" home beta >/dev/null
+  export MOCK_ROTATED_ID="$beta_id" MOCK_REQUEST_LOG="$HOME/requests"
+  start_home_mock
+  # Fail before sending to this address, whether reached directly or via redirect.
+  export REAL_PYTHON=$(command -v python3) MOCK_REFUSED_URL="$(cat "$HOME/port.refused")"
+  cat > "$HOME/python3" <<'SCRIPT'
+#!/bin/bash
+if [[ ${11:-} != "$CODEX_AUTH_TOKEN_URL" ]]; then exec "$REAL_PYTHON" "$@"; fi
+{
+  cat <<'PY'
+import os, socket
+from urllib.parse import urlsplit
+refused = urlsplit(os.environ['MOCK_REFUSED_URL'])
+real_connect = socket.create_connection
+def connect(address, *args, **kwargs):
+    if address == (refused.hostname, refused.port):
+        with open(os.environ['MOCK_REQUEST_LOG'], 'a') as log:
+            print('REFUSED', file=log)
+        raise ConnectionRefusedError()
+    return real_connect(address, *args, **kwargs)
+socket.create_connection = connect
+PY
+  cat
+} | "$REAL_PYTHON" "$@"
+SCRIPT
+  chmod +x "$HOME/python3"
+  export PATH="$HOME:$PATH"
+  if output=$(CODEX_AUTH_TOKEN_URL="$MOCK_REFUSED_URL" "$cli" refresh-tokens --force beta 2>&1); then
+    fail "refused connection reported success"
+  fi
+  assert_contains "$output" "could not connect; nothing sent"
+  [[ $(cat "$MOCK_REQUEST_LOG") == REFUSED ]] || fail "expected refusal before any POST"
+  "$cli" env beta >/dev/null || fail "initial refusal blocked the home"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "initial refusal blocked retry"
+  grep -q rotated_rt_beta "$auth" || fail "retry did not rotate the home"
+
+  # A refused redirect happens after the original server received the POST.
+  sed 's/rotated_rt_beta/rt_redirect/' "$auth" > "$HOME/redirect"
+  mv "$HOME/redirect" "$auth"
+  : > "$MOCK_REQUEST_LOG"
+  if "$cli" refresh-tokens --force beta >/dev/null 2>&1; then fail "redirect reported success"; fi
+  if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "retried after redirect"; fi
+  assert_contains "$output" "already spent"
+  [[ $(cat "$MOCK_REQUEST_LOG") == $'POST /oauth/token\nREFUSED' ]] || fail "expected exactly one POST before refusal"
+)
+
+test_home_refresh_preserves_unverified_rotations() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json" output attempt command
+  "$cli" home beta >/dev/null
+  cp "$auth" "$HOME/before"
+  cp "$profiles/beta/meta.json" "$HOME/meta.before"
+  export MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS=opaque MOCK_REQUEST_LOG="$HOME/requests"
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' 'if [[ $1 == exec ]]; then touch "$HOME/started"; elif [[ ${2:-} != status ]]; then cp "$HOME/incoming" "$CODEX_HOME/auth.json"; fi' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  start_home_mock
+  for attempt in beta replacement partial interrupted write; do
+    sed "s/rt_beta/rt_$attempt/" "$HOME/before" > "$auth"
+    cp "$auth" "$HOME/installed"
+    : > "$MOCK_REQUEST_LOG"
+    # Limit only the client: the large mock response cannot fit in the reserved file.
+    if output=$(ulimit -f 128; "$cli" refresh-tokens --force beta 2>&1); then fail "installed invalid rotation"; fi
+    case "$attempt" in
+      partial) assert_contains "$output" "incomplete replacement" ;;
+      interrupted) assert_contains "$output" "interrupted or unreadable" ;;
+      write) assert_contains "$output" "Cannot save recovery data" ;;
+      *) assert_contains "$output" "Cannot verify the login" ;;
+    esac
+    printf '%s\n' "$output" >> "$HOME/errors"
+    cat "$profiles/beta/usage.json" >> "$HOME/errors"
+    for command in touch env; do
+      if output=$("$cli" "$command" beta 2>&1); then fail "$command accepted spent token"; fi
+      assert_contains "$output" "codex-auth add beta"
+      assert_not_contains "$output" "CODEX_HOME="
+      printf '%s\n' "$output" >> "$HOME/errors"
+    done
+    [[ ! -e "$HOME/started" ]] || fail "touch launched Codex with a spent token"
+    if output=$("$cli" refresh-tokens --force beta 2>&1); then fail "accepted spent token"; fi
+    assert_contains "$output" "already spent"
+    printf '%s\n' "$output" >> "$HOME/errors"
+    [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "retried a spent refresh token"
+    cmp -s "$HOME/installed" "$auth" || fail "invalid rotation replaced home login"
+    cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "invalid rotation changed metadata"
+  done
+  python3 -I -S - "$auth" "$HOME/errors" <<'PY'
+import hashlib, json, stat, sys
+from pathlib import Path
+home = Path(sys.argv[1]).parent
+errors = Path(sys.argv[2]).read_text()
+assert len(list(home.glob('auth.json.rotated.*'))) == 5
+assert not list(home.glob('.spent.*'))
+for name in ('beta', 'replacement', 'partial', 'interrupted', 'write'):
+    spent = 'rt_' + name
+    digest = hashlib.sha256(spent.encode()).hexdigest()
+    assert digest not in errors and spent not in errors
+    path = home / ('auth.json.rotated.' + digest)
+    assert path.is_file()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if name in ('interrupted', 'write'):
+        continue
+    tokens = json.loads(path.read_text())['tokens']
+    assert tokens['refresh_token'] == 'rotated_' + spent
+    assert tokens.get('access_token') == (None if name == 'partial' else 'opaque')
+PY
+  # Profiles tried on an earlier build may still have the separate marker.
+  sed 's/rt_beta/rt_previous/' "$HOME/before" > "$auth"
+  python3 -I -S - "$homes/beta/.spent.auth.json.rotated.previous" <<'PY'
+import hashlib, sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(hashlib.sha256(b'rt_previous').digest())
+PY
+  if "$cli" env beta >/dev/null 2>&1; then fail "ignored earlier spent marker"; fi
+  sed 's/rt_beta/rt_new_login/' "$HOME/before" > "$HOME/incoming"
+  "$cli" add beta >/dev/null 2>&1 || fail "recovery blocked re-login"
+  "$cli" env beta >/dev/null || fail "recovery blocked a fresh login"
+  cmp -s "$HOME/incoming" "$auth" || fail "did not install fresh login"
+)
+
+test_list_and_refresh_distinguish_live_cached_and_failed_homes() (
+  setup_home_profiles pick_pro
+  start_home_mock
+  local output alpha beta
+  "$cli" home beta >/dev/null
+  write_usage_error_fixture "$CODEX_HOME" beta "old usage error"
+  output=$("$cli" refresh-usage beta --utc 2>&1)
+  assert_contains "$output" "Refreshing 1/1: beta"
+  assert_contains "$output" "unavailable  snapshot"
+  assert_not_contains "$output" "old usage error"
+  [[ ! -e "$profiles/alpha/usage.json" ]] || fail "targeted refresh queried alpha"
+
+  output=$("$cli" list --utc)
+  assert_contains "$output" "HOME"
+  assert_contains "$output" "USAGE"
+  alpha=$(printf '%s\n' "$output" | grep 'alpha@example.com')
+  beta=$(printf '%s\n' "$output" | grep 'beta@example.com')
+  assert_contains "$alpha" "* alpha"
+  assert_contains "$alpha" "5h 84%"
+  [[ "$alpha" == *"live "*" snapshot" ]] || fail "expected live snapshot usage"
+  assert_contains "$beta" "5h 95%"
+  [[ "$beta" == *"live "*" $homes/beta" ]] || fail "expected live home usage"
+
+  cp "$profiles/beta/usage.json" "$HOME/cache"
+  output=$(CODEX_AUTH_USAGE_URL=http://127.0.0.1:9/usage "$cli" list)
+  beta=$(printf '%s\n' "$output" | grep 'beta@example.com')
+  assert_contains "$beta" "cached (failed)  $homes/beta"
+  assert_contains "$beta" "5h 95%"
+  cmp -s "$profiles/beta/usage.json" "$HOME/cache" || fail "offline list replaced cache"
+  if output=$(CODEX_AUTH_USAGE_URL=http://127.0.0.1:9/usage "$cli" refresh beta 2>&1); then
+    fail "offline refresh succeeded"
+  fi
+  assert_contains "$output" "cached (failed)  $homes/beta"
+  assert_contains "$output" "5h 95%"
+  assert_contains "$output" "Refresh issue: 1 profile"
+  output=$("$cli" list)
+  assert_not_contains "$output" "Refresh issue:"
+  assert_not_contains "$output" "cached"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "usage lookup switched profiles"
+)
+
+test_list_uses_only_the_homes_own_session_estimates() (
+  setup_home_profiles
+  start_home_mock "" "$beta_access"
+  local now output
+  "$cli" home beta >/dev/null
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  write_session_rate_limit_rollout_fixture "$CODEX_HOME" "2026/12/12" rollout-default "$now" 1 2
+  write_session_rate_limit_rollout_fixture "$homes/beta" "2026/12/12" rollout-beta "$now" 25 30
+  output=$("$cli" list)
+  assert_contains "$output" "~75%"
+  assert_contains "$output" "~70%"
+  assert_not_contains "$output" "~99%"
+)
+
+test_home_requires_a_matching_user_claim() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json"
+  "$cli" home beta >/dev/null
+  # Older metadata has email but no subject. A workspace alone is never enough.
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta"}}' > "$auth"
+  if "$cli" env beta >/dev/null 2>&1; then fail "accepted only a workspace ID"; fi
+  printf '%s\n' '{"accountId":"acct_beta","subject":"sub_beta","email":"beta@example.com"}' > "$profiles/beta/meta.json"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%s"}}\n' "$(make_jwt '' sub_beta 1900000000)" > "$auth"
+  "$cli" env beta >/dev/null || fail "rejected matching subject without email"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt beta@example.com sub_other 1900000000)" > "$auth"
+  if "$cli" env beta >/dev/null 2>&1; then fail "email overrode a conflicting subject"; fi
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt other@example.com sub_beta 1900000000)" > "$auth"
+  if "$cli" env beta >/dev/null 2>&1; then fail "subject overrode a conflicting email"; fi
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt BETA@example.com '' 1900000000)" > "$auth"
+  "$cli" env beta >/dev/null || fail "rejected matching email without subject"
+)
+
+test_home_checks_bearer_identity_even_with_matching_id_token() (
+  setup_home_profiles
+  local auth="$homes/beta/auth.json" bearer
+  "$cli" home beta >/dev/null
+  export MOCK_REQUEST_LOG="$HOME/requests"
+  start_home_mock
+  for bearer in opaque "$(make_jwt '' '' 1900000000)" \
+      "$(make_jwt other@example.com sub_beta 1900000000)" "$(make_jwt beta@example.com sub_other 1900000000)"; do
+    printf '{"tokens":{"account_id":"acct_beta","id_token":"%s","access_token":"%s"}}\n' "$beta_id" "$bearer" > "$auth"
+    if "$cli" refresh beta >/dev/null 2>&1; then fail "ID token masked an unverifiable bearer"; fi
+  done
+  # With email-only metadata, an access subject must be tied to that email.
+  bearer=$(make_jwt '' sub_beta 1900000000)
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s","access_token":"%s"}}\n' "$(make_jwt beta@example.com '' 1900000000)" "$bearer" > "$auth"
+  if "$cli" refresh beta >/dev/null 2>&1; then fail "accepted an unrelated bearer subject"; fi
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "unverified bearer reached the mock"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s","access_token":"%s"}}\n' "$beta_id" "$bearer" > "$auth"
+  "$cli" refresh beta >/dev/null 2>&1 || fail "rejected matching subject with legacy metadata"
+)
+
+test_home_refuses_a_different_login() (
+  setup_home_profiles
+  local output auth="$homes/beta/auth.json"
+  printf '%s\n' '{"accountId":"acct_beta","subject":"sub_beta"}' > "$profiles/beta/meta.json"
+  "$cli" home beta >/dev/null
+  cp "$auth" "$HOME/beta.before"
+  cp "$profiles/beta/meta.json" "$HOME/meta.before"
+  # A second user in the same workspace has the same account_id.
+  create_profile_fixture_with_jwts "$HOME" other other@example.com acct_beta 1790000000 1790000000
+  cp "$HOME/accounts/profiles/other/auth.json" "$auth"
+  export MOCK_REQUEST_LOG="$HOME/requests" CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' ': > "$HOME/started"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  start_home_mock
+  export CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused"
+  export CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits"
+  if output=$("$cli" refresh beta 2>&1); then fail "queried another user's usage"; fi
+  assert_contains "$output" "Cannot verify the login"
+  if "$cli" reset beta --yes >/dev/null 2>&1; then fail "redeemed another user's credits"; fi
+  if "$cli" refresh-tokens --force beta >/dev/null 2>&1; then fail "rotated another user's login"; fi
+  if "$cli" touch beta >/dev/null 2>&1; then fail "touched another user's home"; fi
+  if "$cli" env beta >/dev/null 2>&1; then fail "exported another user's home"; fi
+  [[ ! -e "$HOME/started" && ! -s "$MOCK_REQUEST_LOG" ]] || fail "a mismatched login reached Codex or the mock"
+  cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "changed beta's identity"
+  cmp -s "$HOME/accounts/profiles/other/auth.json" "$auth" || fail "changed the other login"
+
+  # A valid launch can also end with a different login. Don't truncate meta.
+  cp "$HOME/beta.before" "$auth"
+  printf '%s\n' '#!/bin/bash' 'cp "$HOME/accounts/profiles/other/auth.json" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
+  if "$cli" touch beta >/dev/null 2>&1; then fail "accepted a login change during touch"; fi
+  cmp -s "$HOME/accounts/profiles/other/auth.json" "$auth" || fail "mock did not swap the home login"
+  cmp -s "$HOME/meta.before" "$profiles/beta/meta.json" || fail "touch replaced beta's identity"
+)
+
+test_home_reset_rechecks_login_after_usage() (
+  setup_home_profiles
+  "$cli" home beta >/dev/null
+  cp "$profiles/alpha/auth.json" "$HOME/swap"
+  export MOCK_SWAP_HOME=1 MOCK_REQUEST_LOG="$HOME/requests"
+  start_home_mock
+  local output
+  if output=$(CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits" "$cli" reset beta --yes 2>&1); then
+    fail "reset redeemed after the home login changed"
+  fi
+  assert_contains "$output" "Cannot verify the login"
+  assert_contains "$(cat "$MOCK_REQUEST_LOG")" "GET /usage-unused"
+  assert_not_contains "$(cat "$MOCK_REQUEST_LOG")" "POST"
+)
+
+test_home_usage_refresh_does_not_fall_back_to_default_login() (
+  setup_home_profiles
+  start_home_mock "$beta_access"
+  local output
+  "$cli" home beta >/dev/null
+  # A stale marker and a separate, working login must not mask a failed home.
+  printf 'beta\n' > "$CODEX_HOME/accounts/current_profile"
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"separate"}}' > "$CODEX_HOME/auth.json"
+  if output=$("$cli" refresh beta 2>&1); then fail "refresh used the default login after the home returned 401"; fi
+  assert_contains "$output" "token_expired"
+  assert_contains "$output" "unavailable (failed)  $homes/beta"
+  output=$("$cli" list)
+  assert_contains "$output" "unavailable (failed)  $homes/beta"
+  assert_contains "$output" "token_expired"
+  [[ -L "$profiles/beta/auth.json" ]] || fail "usage refresh replaced the home link"
+  grep -q token_beta "$homes/beta/auth.json" || fail "usage refresh overwrote the home"
+)
 
 test_cron_add_lists_and_deletes_managed_touch_job() {
   local home_dir stub_codex_dir fake_crontab_dir crontab_file output list_output delete_output crontab_body
@@ -1390,6 +2124,36 @@ JSON
   assert_not_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rt_stale"
 }
 
+test_refresh_tokens_checks_legacy_snapshot_bearer() (
+  setup_home_profiles
+  local auth="$profiles/alpha/auth.json" id bearer other saved
+  id=$(make_jwt alpha@example.com '' 1900000000)
+  bearer=$(make_jwt '' sub_alpha 1900000000)
+  other=$(make_jwt '' sub_other 1900000000)
+  export MOCK_REQUEST_LOG="$HOME/requests" MOCK_ROTATED_ID="$id" MOCK_ROTATED_ACCESS="${bearer}rotated"
+  start_home_mock rt_alpha
+  printf '{"tokens":{"account_id":"acct_alpha","id_token":"%s","access_token":"%slive","refresh_token":"rt_live"}}\n' "$id" "$bearer" > "$CODEX_HOME/auth.json"
+  for saved in "$other" opaque; do
+    create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha "$saved" "$id"
+    if "$cli" refresh-tokens --force alpha >/dev/null 2>&1; then fail "accepted an unverified bearer"; fi
+    [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "rotated despite ambiguous live login"
+  done
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha "${bearer}old" "$id"
+  CODEX_AUTH_NOW=1780000000 "$cli" refresh-tokens alpha >/dev/null 2>&1 || fail "did not recognize fresh live bearer"
+  cmp -s "$auth" "$CODEX_HOME/auth.json" || fail "fresh live login did not heal snapshot"
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "rotated a fresh login"
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha "${bearer}old" "$id"
+  "$cli" refresh-tokens --force alpha >/dev/null 2>&1 || fail "did not use matching live bearer"
+  grep -q rotated_rt_live "$auth" || fail "snapshot did not receive the live rotation"
+  cmp -s "$auth" "$CODEX_HOME/auth.json" || fail "live rotation diverged from snapshot"
+  [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "expected one live rotation"
+
+  create_profile_fixture "$CODEX_HOME" beta beta@example.com acct_alpha "$beta_access" "$beta_id"
+  MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS="$beta_access" "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "blocked a different workspace user"
+  grep -q rotated_rt_beta "$profiles/beta/auth.json" || fail "did not rotate the other user's snapshot"
+  cmp -s "$auth" "$CODEX_HOME/auth.json" || fail "other user's refresh changed live login"
+)
+
 test_refresh_tokens_rejects_success_response_without_tokens() {
   # A 200 without replacement tokens must not stamp last_refresh or report a
   # rotation — the old refresh token may already be consumed server-side.
@@ -1571,7 +2335,7 @@ SCRIPT
   [[ ! -e "$home_dir/accounts/profiles/delta" ]] || fail "add must not create a second name for gamma's login"
   grep -q rt_fresh "$home_dir/accounts/profiles/gamma/auth.json" || fail "add should save the fresh login to gamma"
   grep -q rt_rotated "$home_dir/accounts/profiles/alpha/auth.json" || fail "add should keep alpha's tokens"
-  [[ ! -e "$home_dir/accounts/auth.json.pre-add" ]] || fail "add must not leave the stash behind"
+  [[ ! -e "$home_dir/auth.json.pre-add" ]] || fail "add must not leave the stash behind"
   # A leftover meta.json without auth.json holds no login and blocks nothing.
   mkdir -p "$home_dir/accounts/profiles/stale"
   cp "$home_dir/accounts/profiles/gamma/meta.json" "$home_dir/accounts/profiles/stale/meta.json"
@@ -1854,9 +2618,11 @@ test_refresh_live_fallback_syncs_snapshot_when_live_account_matches() {
   local home_dir port_file server_pid output usage_url
   home_dir=$(mktemp -d)
   create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
-  printf 'beta\n' > "$home_dir/accounts/current_profile"
-  cat > "$home_dir/auth.json" <<'JSON'
-{"tokens":{"access_token":"token_live_beta","account_id":"acct_beta"}}
+  # No marker: identify the rotated live login just as list's star does.
+  local live_id
+  live_id=$(make_jwt beta@example.com sub_beta 1900000000)
+  cat > "$home_dir/auth.json" <<JSON
+{"tokens":{"access_token":"${live_id}token_live_beta","account_id":"acct_beta","id_token":"$live_id"}}
 JSON
 
   port_file=$(mktemp)
@@ -1865,6 +2631,12 @@ JSON
   wait_for_file "$port_file" || fail "mock usage server did not start"
   usage_url="http://127.0.0.1:$(cat "$port_file")/usage"
 
+  output=$(NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="$usage_url" /bin/bash "$ROOT_DIR/bin/codex-auth" list)
+  assert_contains "$output" "* beta"
+  assert_contains "$output" "5h 84%"
+  grep -q token_beta "$home_dir/accounts/profiles/beta/auth.json" || fail "list synced a snapshot"
+
+  printf 'gone\n' > "$home_dir/accounts/current_profile"
   output=$(TZ=Europe/Prague NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_USAGE_URL="$usage_url" /bin/bash "$ROOT_DIR/bin/codex-auth" refresh beta 2>&1)
   assert_contains "$output" "snapshot was stale — auto-synced from live Codex session"
   assert_contains "$output" "Refreshed beta"
@@ -1873,6 +2645,25 @@ JSON
   kill "$server_pid" >/dev/null 2>&1 || true
   trap - RETURN
 }
+
+test_refresh_live_fallback_rechecks_the_user_before_sync() (
+  setup_home_profiles
+  rm "$CODEX_HOME/accounts/current_profile"
+  cp "$profiles/beta/auth.json" "$HOME/before"
+  printf '%s\n' '{"tokens":{"account_id":"acct_beta","access_token":"other"}}' > "$CODEX_HOME/auth.json"
+  export MOCK_REQUEST_LOG="$HOME/requests" MOCK_SWAP_DEFAULT="$HOME/swap"
+  cp "$CODEX_HOME/auth.json" "$MOCK_SWAP_DEFAULT"
+  start_home_mock "$beta_access"
+  if "$cli" refresh beta >/dev/null 2>&1; then fail "retried with just a workspace ID"; fi
+  [[ $(wc -l < "$MOCK_REQUEST_LOG") -eq 1 ]] || fail "sent an unverified default login"
+  cmp -s "$HOME/before" "$profiles/beta/auth.json" || fail "synced another workspace member"
+
+  # The verified login is replaced while its usage request is in flight.
+  sed 's/token_beta/token_live/' "$HOME/before" > "$CODEX_HOME/auth.json"
+  "$cli" refresh beta >/dev/null 2>&1 || fail "matching user could not retry"
+  [[ ! -e "$MOCK_SWAP_DEFAULT" ]] || fail "mock did not swap the login"
+  cmp -s "$HOME/before" "$profiles/beta/auth.json" || fail "synced after the user changed"
+)
 
 test_refresh_live_fallback_requires_matching_live_account() {
   local home_dir port_file server_pid output usage_url status=0
@@ -2486,6 +3277,7 @@ main() {
   test_list_shows_refresh_issue_heading_when_all_profiles_have_errors
   test_refresh_without_args_refreshes_all_profiles_without_prompting
   test_refresh_live_fallback_syncs_snapshot_when_live_account_matches
+  test_refresh_live_fallback_rechecks_the_user_before_sync
   test_refresh_live_fallback_requires_matching_live_account
   test_refresh_marks_session_backfilled_percents_as_approximate
   test_list_marks_fallback_endpoint_usage_as_approximate
@@ -2510,6 +3302,29 @@ main() {
   test_switch_saves_rotated_live_tokens_to_their_profile_without_a_marker
   test_switch_never_saves_older_live_tokens_over_a_newer_snapshot
   test_switch_tells_apart_two_logins_in_one_workspace
+  test_home_dry_run_env_idempotency_and_switch
+  test_home_batch_dry_run_changes_nothing
+  test_home_refuses_to_replace_an_existing_login
+  test_home_preflights_destination_directories
+  test_home_rejects_cross_device_dry_run
+  test_home_probes_hard_links_for_the_whole_batch
+  test_home_rejects_active_and_duplicate_logins_before_moving_anything
+  test_home_add_updates_one_login_and_preserves_unmatched_logins
+  test_home_add_keeps_a_verified_default_renewal
+  test_interrupted_add_installs_verified_home_renewal
+  test_home_add_rolls_back_staging_failures
+  test_pick_ranks_only_live_headroom_across_snapshots_and_homes
+  test_cron_picker_includes_separate_homes
+  test_home_refresh_touch_and_cron_stay_isolated
+  test_home_refresh_preserves_unverified_rotations
+  test_home_refresh_releases_only_unsent_reservations
+  test_list_and_refresh_distinguish_live_cached_and_failed_homes
+  test_list_uses_only_the_homes_own_session_estimates
+  test_home_usage_refresh_does_not_fall_back_to_default_login
+  test_home_requires_a_matching_user_claim
+  test_home_checks_bearer_identity_even_with_matching_id_token
+  test_home_refuses_a_different_login
+  test_home_reset_rechecks_login_after_usage
   test_cron_add_lists_and_deletes_managed_touch_job
   test_cron_command_keeps_codex_symlink_directory_in_path
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read
@@ -2524,6 +3339,7 @@ main() {
   test_refresh_tokens_force_rotates_fresh_profiles
   test_refresh_tokens_records_revoked_refresh_token_as_issue
   test_refresh_tokens_uses_live_auth_chain_for_the_active_account
+  test_refresh_tokens_checks_legacy_snapshot_bearer
   test_refresh_tokens_rejects_success_response_without_tokens
   test_cron_run_preserves_rotation_error_across_usage_refresh
   test_add_device_auth_passes_flag_to_codex_login

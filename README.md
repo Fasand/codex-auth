@@ -4,7 +4,7 @@ Manage multiple ChatGPT Codex `auth.json` profiles from the command line.
 
 `codex-auth` is a small, practical utility for saving, switching, listing, and refreshing multiple Codex login profiles. It is vibe-coded in the best sense: built quickly, kept useful, and polished enough to share.
 
-Current version: `0.13.5`
+Current version: `0.14.0`
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 
@@ -12,7 +12,8 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 - Save the current Codex auth snapshot as a named profile
 - Switch between saved profiles
-- List profiles with cached usage information
+- Give inactive profiles their own Codex homes for parallel sessions
+- List each profile's home and live usage, or pick the one with the most headroom
 - Optionally show a compact global session-usage footer in `list`
 - Inspect historical local session statistics with `stats`
 - Refresh live usage data for one or all profiles, show progress while refreshing, and then print the updated list
@@ -140,11 +141,11 @@ The check never runs for scripts, pipes, or cron jobs (interactive terminals onl
 
 ## Install a specific tagged version
 
-The repository keeps retained release tags so you can install specific historical versions when needed. Use the same raw GitHub pattern, but replace `main` with a tag such as `0.11.0`:
+To install a specific release, replace `main` with a retained tag such as `0.13.0`:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Fasand/codex-auth/0.11.0/install.sh) \
-  --from https://raw.githubusercontent.com/Fasand/codex-auth/0.11.0
+bash <(curl -fsSL https://raw.githubusercontent.com/Fasand/codex-auth/0.13.0/install.sh) \
+  --from https://raw.githubusercontent.com/Fasand/codex-auth/0.13.0
 ```
 
 You can also install any other retained tag the same way:
@@ -204,6 +205,27 @@ codex-auth --version
 
 Run `codex-auth help` for the full command reference.
 
+### Separate homes for parallel sessions
+
+Keep the default login active and give an **inactive** profile its own home. Run these commands from the original Codex home. Stop sessions using the profile before moving it.
+
+```bash
+codex-auth home personal --dry-run
+codex-auth home personal
+codex-auth env personal
+CODEX_HOME="$HOME/.codex-homes/personal" codex
+```
+
+`codex-auth env personal` prints a shell-quoted assignment for the last line. Scope it to the Codex process so future `codex-auth` commands still see the original profile directory.
+
+- `home` accepts several names. Each snapshot and destination must support hard links between them. The command checks the whole batch for active or duplicate logins and destination conflicts, then tests hard links with empty files before moving any login. On Linux it also needs readable mount IDs in `/proc/self/fdinfo` and rejects bind-mounted snapshot files. A dry run compares filesystem IDs only, so it can miss bind mounts. Repeating the move keeps existing homes.
+- Keep files and mounts stable during the move. Preflight is not a transaction: a later write failure can leave earlier profiles moved.
+- The login moves to `~/.codex-homes/<name>/auth.json`. The old snapshot becomes a link, not a second copy. Sessions stay separate. Links share `config.toml`, `AGENTS.md`, `skills`, `prompts`, `rules` and `hooks.json` with the original home.
+- Homes, default-login recovery and usage retries with the default login require a matching email or user ID. A shared workspace ID alone is not enough. Any access token must identify the saved user directly or share a user claim with the matching ID token. Conflicting claims are rejected. Opaque access tokens still work for ordinary snapshots.
+- Use `add <name>` to renew the same login. If you renew the default login by mistake, a verified renewal stays active and updates its snapshot, not the requested home. This also applies if Ctrl-C or SIGTERM interrupts `add` after login writes the file. SIGKILL and power loss bypass recovery. For other mismatches or installation failures, the command restores the default login and reports where it kept the incoming one. `switch`, `save`, `rename` and `remove` are for snapshots only. There is no automatic move back.
+- `codex-auth pick` prints just the name with the most 5-hour headroom across snapshots and homes. Use `codex-auth pick --need weekly --plan pro` to change the window or filter by plan (`pro` or `plus`). It skips failed lookups, exhausted profiles and session estimates, breaks ties by name and exits nonzero if nothing qualifies. It never switches profiles.
+- `codex-auth pick --homes-only` refreshes and ranks only profiles with separate homes. It works with `--need` and `--plan` and never falls back to a snapshot.
+
 ### Timezone display
 
 - The embedded Python helpers run isolated (`python3 -I -S`), so a startup hook that adds trusted certificates (for example `pip-system-certs` behind a corporate proxy) does not apply. Point `SSL_CERT_FILE` at a PEM bundle that includes your proxy's CA instead.
@@ -213,7 +235,8 @@ Run `codex-auth help` for the full command reference.
 
 ### Refresh behavior
 
-- `codex-auth refresh-usage` and `codex-auth refresh` refresh **usage data** from ChatGPT Codex usage endpoints. They do not perform a Codex OAuth token refresh by themselves.
+- `codex-auth list` now checks live usage for every profile. `HOME` shows the separate home path or `snapshot`. `USAGE` says `live` after a successful lookup, `cached (failed)` when showing older figures, or `unavailable (failed)` without a usable cache. `CHECKED` is the last successful lookup. A failed lookup does not fail the list or replace a saved diagnosis.
+- `codex-auth refresh-usage <name>` (alias `refresh`) queries only that profile. Other rows show `cached` or `unavailable`. Neither listing nor refreshing usage rotates OAuth tokens.
 - `codex-auth refresh-usage` or `codex-auth refresh` with no profile name refreshes every saved profile directly, same as `--all`.
 - The `RESETS LEFT` column shows how many earned usage-reset credits ("Full reset (Weekly + 5 hr)") the account still holds, `usable now` when the account is at its limit so a reset would take effect, and the date the soonest credit expires. The count comes from the usage payload (`rate_limit_reset_credits`); refresh also reads `/backend-api/wham/rate-limit-reset-credits` and stores each credit's expiry (never its id) in the profile's `usage.json` under `reset_credits`.
 - `codex-auth reset <name> --yes` redeems one of those credits (the soonest-expiring) for that profile's account, using the same `POST /backend-api/wham/rate-limit-reset-credits/consume` request as the Codex CLI. A credit resets every window at once. It refuses unless the profile is `usable now`, prints the limits before and after, and does not switch the active profile. The server applies a redeem with a short lag, so it re-reads the usage up to six times, 5 seconds apart; if the figures still have not moved it says so instead of printing stale numbers as After. Without `--yes` it only says what it would do.
@@ -226,17 +249,18 @@ Run `codex-auth help` for the full command reference.
 ### Token status, refresh-tokens, and touch
 
 - `codex-auth token-status [profile|--all]` shows saved ID-token and access-token expirations, last refresh time, and whether a refresh token is present. With no profile name, it lists all saved profiles.
-- `codex-auth refresh-tokens [<profile>|--all] [--force]` rotates a profile's OAuth tokens directly via the same refresh grant the Codex CLI performs, then saves the result. By default it skips profiles whose access token still has more than 5 days of life (`CODEX_AUTH_REFRESH_TOKENS_MIN_VALID_SECONDS` overrides the threshold); `--force` always rotates. When the target profile is the currently active account, the live `auth.json` is refreshed and the snapshot healed from it, so a superseded snapshot refresh token is never replayed. This consumes no model usage.
-- `codex-auth touch <profile>|--all` switches to each target profile, runs a minimal non-interactive `codex exec` prompt in a temporary empty directory, saves the live `auth.json` back to that profile, reports whether the ID/access tokens actually changed, and then restores the profile that was active before the touch. Use it as an end-to-end verification; `refresh-tokens` is the cheaper keep-alive.
+- `codex-auth refresh-tokens [<profile>|--all] [--force]` rotates a profile's OAuth tokens directly via the same refresh grant the Codex CLI performs, then saves the result. By default it skips profiles whose access token still has more than 5 days of life (`CODEX_AUTH_REFRESH_TOKENS_MIN_VALID_SECONDS` overrides the threshold); `--force` skips this age check. When the target profile is the currently active account, the live `auth.json` is refreshed and the snapshot healed from it, so a superseded snapshot refresh token is never replayed. This consumes no model usage.
+- Before refreshing a separate home, `refresh-tokens` reserves a private recovery file. If the response is interrupted, incomplete or unverifiable, or saving fails, `refresh-tokens` (even with `--force`), `touch` and `env` block that login. The file may contain replacement credentials. Leave it private and renew the login with `codex-auth add <name>`.
+- `codex-auth touch <profile>|--all` runs a minimal non-interactive `codex exec` prompt and reports whether tokens changed. For snapshots it switches, saves and restores the original login. For separate homes it runs in that home directly, as do `refresh-tokens` and scheduled refreshes.
 - One login lives under one name, because two names would share one single-use refresh token and `refresh-tokens --all` would spend it twice. `save` refuses a login that another profile already holds (same account, even after Codex rotated its tokens): update that profile with `codex-auth save <its name>`, or rename it. `add` of an account that is already saved puts the fresh login into that profile instead of creating a second name.
-- Commands that change live or saved auth (`switch`, `save`, `add`, `touch`, `refresh-tokens`, `refresh`, `reset`, `rename`, `remove`) take one lock, a kernel `flock` on `~/.codex/accounts/auth.lock`, so they never interleave. A second one waits up to 60 seconds (`CODEX_AUTH_LOCK_WAIT`), then gives up without changing anything. The lock is released when its holder exits, even after `kill -9`. An interrupted `touch` switches back to the original account.
+- Commands that change auth or usage caches (including `home`, `list` and `pick`) share a kernel `flock` on `~/.codex/accounts/auth.lock`. A second command waits up to 60 seconds (`CODEX_AUTH_LOCK_WAIT`). The lock is released when its holder exits, even after `kill -9`. An interrupted `touch` switches back to the original account.
 - The touch command uses `--ephemeral`, `--ignore-user-config`, `--ignore-rules`, `--skip-git-repo-check`, and a read-only sandbox to keep the request small and avoid loading MCP/user/project customizations.
 - Codex does not necessarily rotate tokens on every touch. If the current access token is still acceptable to Codex, `touch` can complete successfully and report that tokens were unchanged.
 - Touching profiles consumes a small amount of Codex usage because it sends a real request.
 
 ### Why a saved profile can go stale (refresh-token rotation)
 
-A saved profile is a point-in-time copy of Codex's `auth.json`. That file holds a short-lived access token **and** a refresh token, and OpenAI issues **one live refresh token per account**: every time Codex refreshes (or you run `codex login` again for that account, on this or another machine), a new refresh token is minted and the previous one is invalidated. A snapshot taken before that rotation still contains the old, now-dead refresh token. Replaying a superseded refresh token can get the entire grant revoked server-side, killing even the newest token.
+A snapshot is a point-in-time copy of Codex's `auth.json`. A separate home uses its file directly instead. The file holds a short-lived access token **and** a refresh token. A snapshot taken before rotation still contains the old refresh token. Replaying a superseded refresh token can get the entire grant revoked server-side, killing even the newest token.
 
 Note on limit windows: OpenAI removed the 5-hour window for paid plans on 2026-07-12 (described as temporary), which is why Plus currently shows a single weekly window. `codex-auth` labels windows from the reported `limit_window_seconds` rather than assuming durations, so if the 5-hour window returns it will display correctly again.
 
@@ -284,7 +308,7 @@ What `codex-auth` does about it:
 
 The repo includes `completions/codex-auth.bash`, which enables tab completion for:
 
-- top-level commands such as `list`, `switch`, `refresh-usage`, `refresh`, `token-status`, `touch`, `cron`, and `update`
+- top-level commands including `list`, `home`, `codex-auth env`, `pick`, `switch`, `refresh-usage`, `touch` and `cron`
 - saved profile names read from `~/.codex/accounts/profiles`
 - `--all`, `--utc`, `--with-stats`, `--period`, `--recompute`, and cron flags such as `--time`, `--schedule`, `--profile`, and `--yes` for the relevant commands
 

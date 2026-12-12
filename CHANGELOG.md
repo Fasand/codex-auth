@@ -2,6 +2,12 @@
 
 Newest releases go at the top.
 
+## 0.14.0 - 2026-12-12
+
+- Move inactive profiles into separate Codex homes with `codex-auth home`. Use `codex-auth env <name>` to launch a session there. Refresh, touch and scheduled jobs use that home's single login directly.
+- `list` now checks live usage. Both `list` and `refresh-usage` show each home and distinguish live results, cached figures and failed lookups.
+- `pick` prints the profile with the most live 5-hour or weekly headroom, optionally filtered by plan. Use `--homes-only` to skip snapshots before refreshing usage.
+
 ## 0.13.5 - 2026-12-04
 
 - One login now lives under one profile name. Two names for one login shared one single-use refresh token, so `refresh-tokens --all` and scheduled rotation spent it twice and left one profile needing a re-login. `save` refuses a login another profile already holds; `add` of an account that is already saved puts the fresh login into that profile.
