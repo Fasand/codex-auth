@@ -148,6 +148,8 @@ require_cmd() {
 AUTH_LOCK_HELD=0
 ADD_STASH=""
 ADD_INCOMING=""
+ADD_HOME=0
+ADD_OUTGOING=""
 TOUCH_ARMED=0
 TOUCH_CHILD=""
 acquire_auth_lock() {
@@ -203,6 +205,19 @@ PY
     fi
     if [[ -s "$ADD_INCOMING" ]]; then
       chmod 600 "$ADD_INCOMING" || note "Could not restrict permissions on $ADD_INCOMING"
+      # A completed login can invalidate the stash even before login status runs.
+      if (( ADD_HOME )) && [[ -f "$ADD_STASH" ]] && live_auth_matches_profile "$ADD_INCOMING" "$ADD_STASH" default; then
+        if ! mv -f "$ADD_INCOMING" "$AUTH_FILE"; then
+          note "Could not activate renewed default login; kept at $ADD_INCOMING"
+          return 1
+        fi
+        rm -f "$ADD_STASH" || note "Could not remove spent stash at $ADD_STASH"
+        note "Kept renewed default login active"
+        if [[ -n "$ADD_OUTGOING" ]] && ! sync_live_auth_to_profile_snapshot "$ADD_OUTGOING" user; then
+          note "Default login renewed but could not sync '$ADD_OUTGOING'"
+        fi
+        return 0
+      fi
       note "New login kept at $ADD_INCOMING"
     else
       rm -f "$ADD_INCOMING"
@@ -431,7 +446,9 @@ if expected:
     verified = matching_keys(user, prior)
     if not verified and (scope != 'auto' or not (account and saved)):
         sys.exit(mismatch)
-    # A claim-bearing access token must match directly or via the ID token.
+    # Only legacy snapshots may use an opaque access token.
+    if scope != 'auto' and 'access_token' in tokens and not bearer:
+        sys.exit(mismatch)
     if bearer and not linked and not verified.intersection(bearer):
         sys.exit(mismatch)
     # A rotation can omit a claim. Don't erase the other identifier from meta.
@@ -2182,6 +2199,16 @@ for name in dict.fromkeys(sys.argv[4:]):
         sys.exit(f"codex-auth: sessions must be isolated in {home}")
     plans.append((src, dst, links))
 
+def mount_id(file):
+    try:
+        info = Path(f'/proc/self/fdinfo/{file.fileno()}').read_text()
+    except OSError as exc:
+        sys.exit(f"codex-auth: cannot verify mount for {file.name}: {exc}")
+    for line in info.splitlines():
+        if line.startswith('mnt_id:'):
+            return line.split()[1]
+    sys.exit(f"codex-auth: cannot verify mount for {file.name}")
+
 # Bind mounts can share st_dev but reject hard links. Probe every pair with
 # an empty file before publishing any login.
 if not dry:
@@ -2190,6 +2217,11 @@ if not dry:
         dst.parent.mkdir(mode=0o700, exist_ok=True)
         if not src.is_symlink():
             with tempfile.NamedTemporaryFile(dir=src.parent) as probe:
+                # A file-only bind mount bypasses a directory-level probe.
+                if sys.platform == 'linux':
+                    with src.open('rb') as snapshot:
+                        if mount_id(snapshot) != mount_id(probe):
+                            sys.exit(f"codex-auth: {src} is a mount point")
                 target = dst.with_name(Path(probe.name).name)
                 try:
                     os.link(probe.name, target)
@@ -2543,9 +2575,9 @@ add_profile() {
   # previously working profile gets its refresh token invalidated. With no
   # auth.json present there is nothing to revoke.
   refuse_legacy_marker
-  local stash="" outgoing="" requested_home=0 scope=auto
+  local stash="" outgoing="" scope=auto
   if is_homed "$profile_name"; then
-    requested_home=1
+    ADD_HOME=1
     scope=user
   fi
   if [[ -f "$AUTH_FILE" ]]; then
@@ -2553,6 +2585,7 @@ add_profile() {
     # newest chain to the profile it belongs to (by identity) before codex
     # login replaces auth.json.
     outgoing=$(find_live_profile "$scope" || true)
+    ADD_OUTGOING=$outgoing
     if [[ -n "$outgoing" ]]; then
       local sync_status=0
       sync_live_auth_to_profile_snapshot "$outgoing" "$scope" 2>/dev/null || sync_status=$?
@@ -2599,27 +2632,17 @@ add_profile() {
   # A fresh login invalidates the account's earlier refresh token, so it
   # replaces the profile that already holds this account (SP-2644).
   local other
-  if (( ! requested_home )) && other=$(login_saved_as_other "$profile_name"); then
+  if (( ! ADD_HOME )) && other=$(login_saved_as_other "$profile_name"); then
     note "This login is already saved as '$other'; saving the fresh login there instead of as '$profile_name'"
     profile_name=$other
   fi
-  if (( requested_home )) || is_homed "$profile_name"; then
+  if (( ADD_HOME )) || is_homed "$profile_name"; then
+    ADD_HOME=1
     local home_auth meta incoming="$ADD_INCOMING"
     mv -f "$AUTH_FILE" "$incoming" || die "Could not stage new login for '$profile_name'"
     chmod 600 "$incoming"
     meta=$(profile_meta_path "$profile_name")
     if ! is_homed "$profile_name" || ! live_auth_matches_profile "$incoming" "$meta" home; then
-      # Signing in to the default again invalidates its stashed chain.
-      if [[ -n "$stash" ]] && live_auth_matches_profile "$incoming" "$stash" default; then
-        mv -f "$incoming" "$AUTH_FILE"
-        ADD_INCOMING=""
-        rm -f "$stash"
-        ADD_STASH=""
-        if [[ -n "$outgoing" ]] && ! sync_live_auth_to_profile_snapshot "$outgoing" user; then
-          die "Default login renewed but could not sync '$outgoing'; home unchanged"
-        fi
-        die "Login does not match '$profile_name'; home unchanged, renewed default login kept active"
-      fi
       die "Login does not match '$profile_name'; home unchanged"
     fi
     [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
