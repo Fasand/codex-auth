@@ -2709,8 +2709,8 @@ run_login_paste_callback() {
   sleep 1
   note ""
   note "Open the sign-in URL above in a browser on any machine and sign in."
-  note "The browser then lands on http://localhost:1455/auth/callback?code=... and shows an error page: that is expected."
-  note "Copy that whole URL from the address bar and paste it here."
+  note "The browser then lands on http://127.0.0.1:1455/auth/callback?code=... (or localhost) and shows an error page: that is expected."
+  note "Copy that whole URL from the address bar, paste it here and press Enter."
   while kill -0 "$ADD_LOGIN_PID" 2>/dev/null; do
     if ! read -r -p "Callback URL: " url; then
       note "No callback URL read; cancelling login"
