@@ -93,7 +93,7 @@ _codex_auth_completion() {
 
   case "$prev" in
     add)
-      COMPREPLY=( $(compgen -W "--device-auth $profiles" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--device-auth --paste-callback $profiles" -- "$cur") )
       return 0
       ;;
     env|save|switch|remove|rm|delete)

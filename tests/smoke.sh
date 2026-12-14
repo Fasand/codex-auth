@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.14.0"
+EXPECTED_VERSION="0.15.0"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -555,7 +555,7 @@ test_version_flag_reports_the_current_version() {
   output=$(bash "$ROOT_DIR/bin/codex-auth" --version)
   [[ "$output" == "$EXPECTED_VERSION" ]] || fail "expected version $EXPECTED_VERSION, got: $output"
   [[ "$(cat "$ROOT_DIR/VERSION")" == "$EXPECTED_VERSION" ]] || fail "VERSION does not match the CLI"
-  assert_contains "$(cat "$ROOT_DIR/RELEASE_NOTES")" $'0.14.0\t'
+  assert_contains "$(cat "$ROOT_DIR/RELEASE_NOTES")" $'0.15.0\t'
 }
 
 test_dependency_check_reports_runtime_requirements() {
@@ -602,7 +602,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-12"
+  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-14"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -2236,6 +2236,57 @@ SCRIPT
   assert_contains "$(cat "$home_dir/accounts/profiles/devprof/auth.json")" "rt_dev"
 }
 
+test_add_paste_callback_forwards_the_url() {
+  local home_dir stub_dir output port
+  home_dir=$(mktemp -d)
+  stub_dir=$(mktemp -d)
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  cat > "$stub_dir/codex" <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "login" && "${2:-}" == "status" ]]; then
+  exit 0
+fi
+[[ "${BROWSER:-}" == "true" ]] || { echo "BROWSER not neutralised" >&2; exit 1; }
+echo "Navigate to https://auth.example/oauth/authorize?redirect_uri=http://localhost:$CODEX_STUB_PORT/auth/callback"
+exec python3 - <<'PY'
+import os, http.server, urllib.parse
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        ok = q.get('code') == ['c0de'] and q.get('state') == ['st4te']
+        self.send_response(200 if ok else 400); self.end_headers()
+        if ok:
+            open(os.environ['CODEX_HOME'] + '/auth.json', 'w').write('{"tokens":{"access_token":"token_p","refresh_token":"rt_paste","account_id":"acct_p"}}')
+    def log_message(self, *a): pass
+http.server.HTTPServer(('127.0.0.1', int(os.environ['CODEX_STUB_PORT'])), H).handle_request()
+PY
+SCRIPT
+  chmod +x "$stub_dir/codex"
+
+  output=$(printf '%s\n' "not a url" "http://localhost:$port/auth/callback?code=c0de&state=st4te&scope=openid" \
+    | PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" CODEX_STUB_PORT="$port" NO_COLOR=1 \
+    CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/unreachable" \
+    timeout 30 bash "$ROOT_DIR/bin/codex-auth" add pasteprof --paste-callback 2>&1)
+
+  assert_contains "$output" "paste the callback URL"
+  assert_contains "$output" "not a localhost /auth/callback URL"
+  assert_contains "$output" "Saved profile 'pasteprof'"
+  assert_contains "$(cat "$home_dir/accounts/profiles/pasteprof/auth.json")" "rt_paste"
+}
+
+test_refresh_names_a_profile_without_auth_json() {
+  local home_dir output status=0
+  home_dir=$(mktemp -d)
+  mkdir -p "$home_dir/accounts/profiles/gone"
+  output=$(CODEX_HOME="$home_dir" NO_COLOR=1 CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/unreachable" \
+    bash "$ROOT_DIR/bin/codex-auth" refresh gone 2>&1) || status=$?
+  [[ $status -ne 0 ]] || fail "expected refresh to fail for a profile without auth.json"
+  assert_contains "$output" "auth.json missing"
+  assert_contains "$output" "codex-auth add gone"
+  assert_not_contains "$output" "Traceback"
+}
+
 test_add_failure_suggests_device_auth() {
   local home_dir stub_dir output status=0
   home_dir=$(mktemp -d)
@@ -2256,11 +2307,12 @@ SCRIPT
 
   [[ $status -ne 0 ]] || fail "expected add to fail when codex login fails"
   assert_contains "$output" "codex-auth add broken --device-auth"
+  assert_contains "$output" "codex-auth add broken --paste-callback"
 
   # The device-auth run must not suggest itself again on failure.
   output=$(PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" NO_COLOR=1 \
     /bin/bash "$ROOT_DIR/bin/codex-auth" add broken --device-auth 2>&1) || true
-  assert_not_contains "$output" "Try the device-code flow"
+  assert_not_contains "$output" "--paste-callback"
 }
 
 test_add_stashes_live_auth_before_codex_login() {
@@ -3343,6 +3395,8 @@ main() {
   test_refresh_tokens_rejects_success_response_without_tokens
   test_cron_run_preserves_rotation_error_across_usage_refresh
   test_add_device_auth_passes_flag_to_codex_login
+  test_add_paste_callback_forwards_the_url
+  test_refresh_names_a_profile_without_auth_json
   test_add_failure_suggests_device_auth
   test_add_stashes_live_auth_before_codex_login
   test_one_login_cannot_be_saved_under_two_names

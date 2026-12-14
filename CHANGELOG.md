@@ -2,6 +2,11 @@
 
 Newest releases go at the top.
 
+## 0.15.0 - 2026-12-14
+
+- `codex-auth add <name> --paste-callback` signs in with the browser on any machine (over Tailscale, from a phone) when device-code login is not available. Open the printed sign-in URL there; the browser ends on an error page at `http://localhost:1455/auth/callback?code=...`; paste that URL back and codex-auth forwards it to the login server on this machine. It accepts only a localhost callback URL with a code and state.
+- `list`, `refresh` and `token-status` name a profile whose home lost its login (`auth.json` missing, for example after a failed `codex login`) and the command that fixes it, instead of printing a Python traceback.
+
 ## 0.14.0 - 2026-12-12
 
 - Move inactive profiles into separate Codex homes with `codex-auth home`. Use `codex-auth env <name>` to launch a session there. Refresh, touch and scheduled jobs use that home's single login directly.

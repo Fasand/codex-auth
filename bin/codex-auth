@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.14.0"
+APP_VERSION="0.15.0"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -64,10 +64,12 @@ Commands:
   current [--utc]           Show the currently active auth profile or current auth summary
   save <name>               Save the current auth.json as a named profile
   switch [name]             Switch to a saved profile (interactive if name omitted)
-  add <name> [--device-auth]
+  add <name> [--device-auth|--paste-callback]
                             Stash live auth safely, run codex login, save the result as <name>
                             --device-auth uses a device code instead of a browser
                             (for headless/remote machines, including WSL/SSH)
+                            --paste-callback: sign in from a browser on any machine, then
+                            paste the localhost callback URL it lands on
   refresh-usage [--utc] [--with-stats] [<name>|--all]
                             Query live usage for one profile, or all profiles when no name is given
   refresh [--utc] [--with-stats] [<name>|--all]
@@ -148,6 +150,7 @@ require_cmd() {
 AUTH_LOCK_HELD=0
 ADD_STASH=""
 ADD_INCOMING=""
+ADD_LOGIN_PID=""
 ADD_HOME=""
 ADD_OUTGOING=""
 TOUCH_ARMED=0
@@ -183,6 +186,11 @@ PY
 on_exit() {
   # Restoring must finish even if another signal arrives.
   trap '' INT TERM
+  if [[ -n "$ADD_LOGIN_PID" ]]; then
+    kill -TERM "$ADD_LOGIN_PID" 2>/dev/null || true
+    wait "$ADD_LOGIN_PID" 2>/dev/null || true
+    ADD_LOGIN_PID=""
+  fi
   if [[ -n "$TOUCH_CHILD" ]]; then
     kill -TERM "$TOUCH_CHILD" 2>/dev/null || true
     wait "$TOUCH_CHILD" 2>/dev/null || true
@@ -285,6 +293,12 @@ is_homed() {
 
 require_snapshot() {
   ! is_homed "$1" || die "Profile '$1' has its own home; use codex-auth env $1 instead"
+}
+
+# A home whose login was removed (a failed or cancelled codex login, SP-3797)
+# has no auth.json: say so and how to fix it, instead of a Python traceback.
+missing_login_message() {
+  printf "no login in %s (auth.json missing); log in again: codex-auth add %s [--paste-callback|--device-auth]\n" "${2%/*}" "$1"
 }
 
 profile_auth_path() {
@@ -1263,6 +1277,12 @@ refresh_usage_for_profile() {
   [[ -d "$dir" ]] || die "Unknown profile '$profile_name'"
   auth_path=$(profile_auth_path "$profile_name") || return 1
   usage_path=$(profile_usage_path "$profile_name")
+  if [[ ! -f "$auth_path" ]]; then
+    output=$(missing_login_message "$profile_name" "$auth_path")
+    [[ "$mode" == list ]] || record_profile_refresh_error "$profile_name" "$usage_path" "$output"
+    printf '%s\n' "$output"
+    return 1
+  fi
   if is_homed "$profile_name"; then
     [[ -L "${auth_path%/*}/sessions" ]] || sessions="${auth_path%/*}/sessions"
   elif [[ -f "$AUTH_FILE" ]] && cmp -s "$AUTH_FILE" "$auth_path"; then
@@ -2658,9 +2678,66 @@ PY
   write_meta_file "$ADD_HOME" "$home_auth" "$meta" || note "Could not update metadata for '$ADD_HOME'"
 }
 
+# codex login's browser flow redirects to http://localhost:<port>/auth/callback
+# on this machine. Signing in from another machine (Tailscale, a phone) ends on
+# an error page there; the URL in its address bar still carries code and state.
+# --paste-callback reads that URL and forwards it to the local login server
+# (SP-3797). Prints the port and the URL, or fails on anything else.
+callback_local_url() {
+  python3 -I -S -X utf8 - "$1" <<'PY2'
+import sys
+from urllib.parse import urlsplit, parse_qs
+raw = sys.argv[1].strip().strip('"\'<>')
+try:
+    u = urlsplit(raw)
+    port = u.port
+except ValueError:
+    sys.exit(1)
+q = parse_qs(u.query)
+if (u.scheme != 'http' or u.hostname not in ('localhost', '127.0.0.1') or not port
+        or u.path != '/auth/callback' or not q.get('code') or not q.get('state')):
+    sys.exit(1)
+print(port, f'http://localhost:{port}/auth/callback?{u.query}')
+PY2
+}
+
+run_login_paste_callback() {
+  local url local_url port tries=0 status=0
+  # BROWSER=true: no browser on this machine; codex still prints the URL.
+  BROWSER=true "$CODEX_AUTH_CODEX_BIN" login 9>&- &
+  ADD_LOGIN_PID=$!
+  sleep 1
+  note ""
+  note "Open the sign-in URL above in a browser on any machine and sign in."
+  note "The browser then lands on http://localhost:1455/auth/callback?code=... and shows an error page: that is expected."
+  note "Copy that whole URL from the address bar and paste it here."
+  while kill -0 "$ADD_LOGIN_PID" 2>/dev/null; do
+    if ! read -r -p "Callback URL: " url; then
+      note "No callback URL read; cancelling login"
+      return 1
+    fi
+    [[ -n "$url" ]] || continue
+    if ! read -r port local_url < <(callback_local_url "$url") || [[ -z "$local_url" ]]; then
+      tries=$((tries + 1))
+      note "That is not a localhost /auth/callback URL with code and state; copy the full address bar URL"
+      (( tries < 5 )) || return 1
+      continue
+    fi
+    # Same host name as the browser would send; the server listens on IPv4 loopback.
+    if curl -fsS --max-time 30 --resolve "localhost:$port:127.0.0.1" -o /dev/null "$local_url" 2>/dev/null; then
+      break
+    fi
+    kill -0 "$ADD_LOGIN_PID" 2>/dev/null || break
+    note "The login server did not accept the URL (an old or reused link?); sign in again and paste the new URL"
+  done
+  wait "$ADD_LOGIN_PID" || status=$?
+  ADD_LOGIN_PID=""
+  return "$status"
+}
+
 add_profile() {
   local profile_name=$1
-  local device_auth=${2:-0}
+  local device_auth=${2:-0}  # 0 browser here, 1 device code, paste: browser elsewhere
   validate_profile_name "$profile_name"
   ensure_dirs
 
@@ -2704,22 +2781,29 @@ add_profile() {
   ADD_INCOMING=$(mktemp "$AUTH_FILE.unmatched.XXXXXX") \
     || die "Could not stage the incoming login; not starting login"
   local -a login_args=(login)
+  local login_ok=1
   if [[ "$device_auth" == "1" ]]; then
     login_args+=(--device-auth)
     note "Starting codex device-auth login for profile '$profile_name'..."
+  elif [[ "$device_auth" == "paste" ]]; then
+    note "Starting codex login for profile '$profile_name' (sign in from any machine, paste the callback URL)..."
   else
     note "Starting codex login for profile '$profile_name'..."
   fi
-  local login_ok=1
-  # No fd 9: a browser that login starts can outlive it and would hold the lock.
-  "$CODEX_AUTH_CODEX_BIN" "${login_args[@]}" 9>&- || login_ok=0
+  if [[ "$device_auth" == "paste" ]]; then
+    run_login_paste_callback || login_ok=0
+  else
+    # No fd 9: a browser that login starts can outlive it and would hold the lock.
+    "$CODEX_AUTH_CODEX_BIN" "${login_args[@]}" 9>&- || login_ok=0
+  fi
   if [[ $login_ok -eq 1 ]]; then
     "$CODEX_AUTH_CODEX_BIN" login status >/dev/null 2>&1 9>&- || login_ok=0
   fi
   if [[ $login_ok -eq 0 || ! -f "$AUTH_FILE" ]]; then
-    if [[ "$device_auth" != "1" ]]; then
-      note "Browser-based login can fail on headless/remote machines (curling the localhost URL does not work)."
-      note "Try the device-code flow instead:  codex-auth add $profile_name --device-auth"
+    if [[ "$device_auth" == "0" ]]; then
+      note "Browser-based login fails when the browser runs on another machine."
+      note "Sign in from any machine and paste the callback URL:  codex-auth add $profile_name --paste-callback"
+      note "Or use the device-code flow:  codex-auth add $profile_name --device-auth"
     fi
     die "codex login did not complete successfully"
   fi
@@ -3168,19 +3252,26 @@ token_status_command() {
   ensure_dirs
   local target=${1:-}
   local use_utc=${2:-0}
-  local payload_file name active_name
+  local payload_file name active_name auth_path
   payload_file=$(mktemp)
   active_name=$(find_matching_profile || true)
   [[ -n "$target" ]] || target="--all"
   if [[ "$target" == "--all" ]]; then
     while IFS= read -r name; do
       [[ -n "$name" ]] || continue
-      token_status_payload_json "$name" "$(profile_auth_path "$name")" "$use_utc" "$active_name" >> "$payload_file"
+      auth_path=$(profile_auth_path "$name")
+      if [[ ! -f "$auth_path" ]]; then
+        note "$name: $(missing_login_message "$name" "$auth_path")"
+        continue
+      fi
+      token_status_payload_json "$name" "$auth_path" "$use_utc" "$active_name" >> "$payload_file"
     done < <(list_profile_names)
   else
     validate_profile_name "$target"
     [[ -d "$(profile_dir "$target")" ]] || die "Unknown profile '$target'"
-    token_status_payload_json "$target" "$(profile_auth_path "$target")" "$use_utc" "$active_name" >> "$payload_file"
+    auth_path=$(profile_auth_path "$target")
+    [[ -f "$auth_path" ]] || die "$target: $(missing_login_message "$target" "$auth_path")"
+    token_status_payload_json "$target" "$auth_path" "$use_utc" "$active_name" >> "$payload_file"
   fi
   if [[ -s "$payload_file" ]]; then
     render_token_status_table "$payload_file"
@@ -5214,21 +5305,22 @@ main() {
       local add_device_auth=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
-          --device-auth)
-            [[ $add_device_auth -eq 0 ]] || die "Usage: codex-auth add <name> [--device-auth]"
+          --device-auth|--paste-callback)
+            [[ "$add_device_auth" == 0 ]] || die "Usage: codex-auth add <name> [--device-auth|--paste-callback]"
             add_device_auth=1
+            [[ "$1" == --device-auth ]] || add_device_auth=paste
             ;;
           -*)
-            die "Usage: codex-auth add <name> [--device-auth]"
+            die "Usage: codex-auth add <name> [--device-auth|--paste-callback]"
             ;;
           *)
-            [[ -z "$add_target" ]] || die "Usage: codex-auth add <name> [--device-auth]"
+            [[ -z "$add_target" ]] || die "Usage: codex-auth add <name> [--device-auth|--paste-callback]"
             add_target="$1"
             ;;
         esac
         shift
       done
-      [[ -n "$add_target" ]] || die "Usage: codex-auth add <name> [--device-auth]"
+      [[ -n "$add_target" ]] || die "Usage: codex-auth add <name> [--device-auth|--paste-callback]"
       acquire_auth_lock
       add_profile "$add_target" "$add_device_auth"
       ;;
