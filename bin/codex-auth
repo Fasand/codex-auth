@@ -298,7 +298,7 @@ require_snapshot() {
 # A home whose login was removed (a failed or cancelled codex login, SP-3797)
 # has no auth.json: say so and how to fix it, instead of a Python traceback.
 missing_login_message() {
-  printf "no login in %s (auth.json missing); log in again: codex-auth add %s [--paste-callback|--device-auth]\n" "${2%/*}" "$1"
+  printf "no login (auth.json missing); log in again: codex-auth add %s [--paste-callback|--device-auth]; home %s\n" "$1" "${2%/*}"
 }
 
 profile_auth_path() {
