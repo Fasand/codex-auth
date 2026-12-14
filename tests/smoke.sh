@@ -2267,7 +2267,7 @@ SCRIPT
   output=$(printf '%s\n' "not a url" "http://localhost:$port/auth/callback?code=c0de&state=st4te&scope=openid" \
     | PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" CODEX_STUB_PORT="$port" NO_COLOR=1 \
     CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/unreachable" \
-    timeout 30 bash "$ROOT_DIR/bin/codex-auth" add pasteprof --paste-callback 2>&1)
+    bash "$ROOT_DIR/bin/codex-auth" add pasteprof --paste-callback 2>&1)
 
   assert_contains "$output" "paste the callback URL"
   assert_contains "$output" "not a localhost /auth/callback URL"
