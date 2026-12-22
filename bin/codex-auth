@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.15.0"
+APP_VERSION="0.15.1"
+# install.sh records the completion directory here, so update can reuse it.
+INSTALLED_COMPLETION_DIR=""
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -107,7 +109,7 @@ Environment:
   CODEX_AUTH_PRICING_CACHE_PATH  Override cached pricing file path
   CODEX_AUTH_PRICING_CACHE_TTL_SECONDS  Override pricing cache TTL (default: 604800)
   CODEX_AUTH_SESSION_STATS_CACHE_PATH  Override parsed session stats cache path
-  CODEX_AUTH_CODEX_BIN    Override codex executable used by add/touch/cron
+  CODEX_AUTH_CODEX_BIN    Override codex executable used by add/touch
   CODEX_AUTH_TOKEN_URL    Override OAuth token endpoint for refresh-tokens
   CODEX_AUTH_OAUTH_CLIENT_ID  Override OAuth client id used by refresh-tokens
   CODEX_AUTH_REFRESH_TOKENS_MIN_VALID_SECONDS
@@ -142,6 +144,25 @@ require_cmd() {
   have_cmd "$1" || die "Required command not found: $1"
 }
 
+# Take a kernel flock on an open fd, waiting up to CODEX_AUTH_LOCK_WAIT seconds.
+flock_fd() {
+  python3 -I -S -X utf8 - "$1" "${CODEX_AUTH_LOCK_WAIT:-60}" <<'PY'
+import fcntl
+import sys
+import time
+
+deadline = time.monotonic() + float(sys.argv[2])
+while True:
+    try:
+        fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            raise SystemExit(1)
+        time.sleep(0.2)
+PY
+}
+
 # One lock for every command that changes live or saved auth (switch, save,
 # add, touch, refresh-tokens, list, refresh, reset, rename, remove), so none of them
 # can interleave and lose a rotated refresh token (SP-2629). A kernel flock on
@@ -160,21 +181,7 @@ acquire_auth_lock() {
   ensure_dirs
   local path="$ACCOUNTS_DIR/auth.lock"
   exec 9>>"$path"
-  python3 -I -S -X utf8 - "${CODEX_AUTH_LOCK_WAIT:-60}" <<'PY' || die "Another codex-auth command is changing auth; try again when it finishes (lock: $path)"
-import fcntl
-import sys
-import time
-
-deadline = time.monotonic() + float(sys.argv[1])
-while True:
-    try:
-        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except BlockingIOError:
-        if time.monotonic() >= deadline:
-            raise SystemExit(1)
-        time.sleep(0.2)
-PY
+  flock_fd 9 || die "Another codex-auth command is changing auth; try again when it finishes (lock: $path)"
   AUTH_LOCK_HELD=1
   trap 'on_exit' EXIT
   trap 'exit 130' INT
@@ -4018,7 +4025,8 @@ USAGE
 
 cron_read_current() {
   if [[ -n "${CODEX_AUTH_CRONTAB_FILE:-}" ]]; then
-    [[ -f "$CODEX_AUTH_CRONTAB_FILE" ]] && cat "$CODEX_AUTH_CRONTAB_FILE"
+    [[ -e "$CODEX_AUTH_CRONTAB_FILE" ]] || return 0
+    cat "$CODEX_AUTH_CRONTAB_FILE" || die "Could not read $CODEX_AUTH_CRONTAB_FILE; nothing was changed"
     return 0
   fi
 
@@ -4026,18 +4034,16 @@ cron_read_current() {
   local out_file err_file status=0
   out_file=$(mktemp)
   err_file=$(mktemp)
-  if crontab -l >"$out_file" 2>"$err_file"; then
-    cat "$out_file"
-  else
-    status=$?
-    if grep -qi 'no crontab' "$err_file" || { [[ ! -s "$out_file" ]] && [[ ! -s "$err_file" ]]; }; then
-      :
-    else
-      cat "$err_file" >&2
-      rm -f "$out_file" "$err_file"
-      return "$status"
-    fi
+  LC_ALL=C crontab -l >"$out_file" 2>"$err_file" || status=$?
+  # Exit 1 with "no crontab for <user>" is how cron says the table does not
+  # exist. Any other failure, even a silent one, must not pass for an empty
+  # table: the next install would wipe the user's jobs.
+  if [[ $status -ne 0 ]] && ! { [[ $status -eq 1 && ! -s "$out_file" ]] && grep -Eq '^(crontab: )?no crontab for ' "$err_file"; }; then
+    cat "$err_file" >&2
+    rm -f "$out_file" "$err_file"
+    die "Could not read the current crontab (crontab -l exited $status); nothing was changed"
   fi
+  cat "$out_file"
   rm -f "$out_file" "$err_file"
 }
 
@@ -4051,72 +4057,86 @@ cron_install_file() {
   crontab "$source_file"
 }
 
+# Run "$@" holding one kernel flock per crontab, whatever CODEX_HOME is: the
+# override file itself, or a per-user file in /tmp (fixed, because TMPDIR and
+# HOME can differ between two sessions that edit the same crontab).
 cron_with_lock() {
   ensure_dirs
-  local lock_dir="$ACCOUNTS_DIR/cron.lock"
-  if ! mkdir "$lock_dir" 2>/dev/null; then
-    die "Another codex-auth cron operation is already running (lock: $lock_dir)"
+  local path="${CODEX_AUTH_CRONTAB_FILE:-}"
+  if [[ -z "$path" ]]; then
+    path="/tmp/codex-auth-cron-$EUID.lock"
+    [[ -e "$path" || -L "$path" ]] || (umask 077; : >> "$path") || die "Could not create $path"
+    [[ -f "$path" && ! -L "$path" && -O "$path" ]] || die "Refusing to use $path as the cron lock: it is not your own regular file"
   fi
-  local status=0
-  set +e
-  ( set -e; "$@" )
-  status=$?
-  set -e
-  rm -rf "$lock_dir"
-  return "$status"
+  (
+    { exec 8>>"$path"; } 2>/dev/null || die "Could not open $path for writing"
+    flock_fd 8 || die "Another codex-auth cron edit is running; try again when it finishes (lock: $path)"
+    "$@"
+  )
 }
 
-cron_jobs_json_from_file() {
-  local crontab_file=$1
-  python3 -I -S -X utf8 - "$crontab_file" <<'PY'
+# The one parser for managed blocks, used by list and delete.
+#   cron_blocks_python list <crontab>                      jobs as JSON lines
+#   cron_blocks_python delete <crontab> <out> <deleted> <all:0|1> [id...]
+# A block that runs into another marker or the end of the file, or holds more
+# than one job line, is damaged: it is reported, never listed or deleted.
+cron_blocks_python() {
+  python3 -I -S -X utf8 - "$@" <<'PY'
 import json
 import re
 import sys
-from pathlib import Path
 
-path = Path(sys.argv[1])
-lines = path.read_text(encoding='utf-8').splitlines() if path.exists() else []
-jobs = []
-current = None
+mode, crontab_path = sys.argv[1:3]
+# Split on \n only and keep undecodable bytes, so other lines survive as is.
+with open(crontab_path, encoding='utf-8', errors='surrogateescape', newline='') as handle:
+    lines = handle.read().split('\n')
 
-for line in lines:
-    begin = re.match(r'^# BEGIN codex-auth touch ([A-Za-z0-9._-]+)\s*$', line)
-    if begin:
-        current = {
-            'id': begin.group(1),
-            'schedule': '',
-            'target': '',
-            'log': '',
-            'cron': '',
-            'command': '',
-        }
+marker = re.compile(r'# (BEGIN|END) codex-auth touch ([A-Za-z0-9._-]+)\s*')
+jobs = []  # (first line, line after the last, job)
+index = 0
+while index < len(lines):
+    begin = marker.fullmatch(lines[index])
+    if not begin or begin.group(1) != 'BEGIN':
+        index += 1
         continue
+    job = dict.fromkeys(('id', 'schedule', 'target', 'log', 'cron', 'command'), '')
+    job['id'] = begin.group(2)
+    active = 0
+    end = index + 1
+    while end < len(lines) and not marker.fullmatch(lines[end]):
+        text = lines[end].strip()
+        field = re.match(r'# (schedule|target|log):(.*)', text)
+        if field:
+            job[field.group(1)] = field.group(2).strip()
+        elif text and not text.startswith('#'):
+            active += 1
+            parts = text.split(None, 5)
+            if len(parts) == 6:
+                job['cron'] = ' '.join(parts[:5])
+                job['command'] = parts[5]
+        end += 1
+    closing = marker.fullmatch(lines[end]) if end < len(lines) else None
+    if closing and closing.groups() == ('END', job['id']) and active <= 1:
+        jobs.append((index, end + 1, job))
+        index = end + 1
+    else:
+        print(f"codex-auth: left damaged cron block '{job['id']}' alone; fix it with crontab -e", file=sys.stderr)
+        index = end
 
-    if current is None:
-        continue
+if mode == 'list':
+    for _, _, job in jobs:
+        print(json.dumps(job, separators=(',', ':')))
+    raise SystemExit(0)
 
-    end = re.match(r'^# END codex-auth touch ([A-Za-z0-9._-]+)\s*$', line)
-    if end:
-        if end.group(1) == current['id']:
-            jobs.append(current)
-        current = None
-        continue
-
-    stripped = line.strip()
-    if stripped.startswith('# schedule:'):
-        current['schedule'] = stripped.split(':', 1)[1].strip()
-    elif stripped.startswith('# target:'):
-        current['target'] = stripped.split(':', 1)[1].strip()
-    elif stripped.startswith('# log:'):
-        current['log'] = stripped.split(':', 1)[1].strip()
-    elif stripped and not stripped.startswith('#'):
-        parts = stripped.split(None, 5)
-        if len(parts) >= 6:
-            current['cron'] = ' '.join(parts[:5])
-            current['command'] = parts[5]
-
-for job in jobs:
-    print(json.dumps(job, separators=(',', ':')))
+out_path, deleted_path, delete_all = sys.argv[3:6]
+ids = set(sys.argv[6:])
+deleted = [item for item in jobs if delete_all == '1' or item[2]['id'] in ids]
+for start, stop, _ in reversed(deleted):
+    del lines[start:stop]
+with open(out_path, 'w', encoding='utf-8', errors='surrogateescape', newline='') as handle:
+    handle.write('\n'.join(lines))
+with open(deleted_path, 'w', encoding='utf-8') as handle:
+    handle.writelines(job['id'] + '\n' for _, _, job in deleted)
 PY
 }
 
@@ -4197,7 +4217,7 @@ cron_list_command() {
   crontab_file=$(mktemp)
   jobs_file=$(mktemp)
   cron_read_current > "$crontab_file"
-  cron_jobs_json_from_file "$crontab_file" > "$jobs_file"
+  cron_blocks_python list "$crontab_file" > "$jobs_file"
   render_cron_jobs_table "$jobs_file"
   rm -f "$crontab_file" "$jobs_file"
 }
@@ -4206,7 +4226,7 @@ cron_job_tsv_from_file() {
   local crontab_file=$1
   local jobs_file
   jobs_file=$(mktemp)
-  cron_jobs_json_from_file "$crontab_file" > "$jobs_file"
+  cron_blocks_python list "$crontab_file" > "$jobs_file"
   python3 -I -S -X utf8 - "$jobs_file" <<'PY'
 import json
 import sys
@@ -4253,6 +4273,7 @@ validate_cron_time() {
   [[ "$time_value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "Invalid time '$time_value' (expected HH:MM, 24-hour)"
 }
 
+# Print the expression as one line of five single-spaced fields.
 validate_cron_expression() {
   local expression=${1:-}
   python3 -I -S -X utf8 - "$expression" <<'PY'
@@ -4261,8 +4282,7 @@ import sys
 parts = sys.argv[1].split()
 if len(parts) != 5:
     raise SystemExit(1)
-if any(part.strip() == '' for part in parts):
-    raise SystemExit(1)
+print(' '.join(parts))
 PY
 }
 
@@ -4359,42 +4379,41 @@ cron_touch_command_label() {
   fi
 }
 
-cron_resolve_codex_bin() {
-  local resolved
-  resolved=$(command -v "$CODEX_AUTH_CODEX_BIN" 2>/dev/null || true)
-  [[ -n "$resolved" ]] || die "Required command not found: $CODEX_AUTH_CODEX_BIN"
-  python3 -I -S -X utf8 - "$resolved" <<'PY'
-import os
-import sys
-
-print(os.path.abspath(sys.argv[1]))
-PY
-}
-
+# The crontab command for a job. It needs Python but never runs codex, so PATH
+# starts with the real interpreter's directory, not a shim's.
 cron_runner_command() {
   local job_id=$1
   local target=$2
-  local script_path codex_bin codex_dir codex_name cron_path command_parts=()
+  local script_path
   script_path=$(resolve_current_executable_path "${BASH_SOURCE[0]:-$0}") || die "Unable to resolve the current executable path"
-  codex_bin=$(cron_resolve_codex_bin)
-  codex_dir=$(CDPATH= cd -- "$(dirname -- "$codex_bin")" && pwd -P)
-  codex_name=$(basename -- "$codex_bin")
-  cron_path="${CODEX_AUTH_CRON_PATH:-$codex_dir:$DEFAULT_CRON_BASE_PATH}"
+  python3 -I -S -X utf8 - "$job_id" "$target" "$script_path" "$CODEX_HOME" "$HOME/.codex" "$CRON_LOG_FILE" \
+    "${CODEX_AUTH_CRON_PATH:-}" "$DEFAULT_CRON_BASE_PATH" "$(command -v python3)" <<'PY'
+import os
+import re
+import shlex
+import sys
 
-  if [[ "$CODEX_HOME" != "$HOME/.codex" ]]; then
-    command_parts+=("CODEX_HOME=$(shell_quote "$CODEX_HOME")")
-  fi
-  command_parts+=("PATH=$(shell_quote "$cron_path")")
-  if [[ "$codex_name" != "codex" || "$CODEX_AUTH_CODEX_BIN" != "codex" ]]; then
-    command_parts+=("CODEX_AUTH_CODEX_BIN=$(shell_quote "$codex_name")")
-  fi
-  command_parts+=("$(shell_quote "$script_path")")
-  command_parts+=("cron")
-  command_parts+=("run")
-  command_parts+=("$(shell_quote "$job_id")")
-  command_parts+=("$(shell_quote "$target")")
+job_id, target, script, home, default_home, log, path, base_path, python = sys.argv[1:]
+if not path:
+    python_dir = os.path.dirname(sys.executable or '')
+    # Homebrew's sys.executable directory can lack the unversioned name.
+    if not os.access(os.path.join(python_dir, 'python3'), os.X_OK):
+        python_dir = os.path.dirname(os.path.abspath(python))
+    path = python_dir + ':' + base_path
+# cron starts in $HOME: an empty or relative entry would run files from there.
+if not all(entry.startswith('/') for entry in path.split(':')):
+    raise SystemExit(f"codex-auth: every entry of the cron PATH must be absolute: {path}")
 
-  printf '%s >> %s 2>&1\n' "${command_parts[*]}" "$(shell_quote "$CRON_LOG_FILE")"
+quote = shlex.quote
+words = [] if home == default_home else ['CODEX_HOME=' + quote(home)]
+words += ['PATH=' + quote(path), quote(script), 'cron', 'run', quote(job_id), quote(target)]
+command = ' '.join(words) + f' >> {quote(log)} 2>&1'
+# cron ends the command at a bare % even inside quotes, and has no way to
+# express a line break or a backslash right before a %.
+if re.search(r'[\r\n]|\\%', command):
+    raise SystemExit('codex-auth: cron cannot run a path that contains a line break or a backslash before %')
+print(command.replace('%', r'\%'))
+PY
 }
 
 cron_print_preview() {
@@ -4488,7 +4507,9 @@ cron_install_job_locked() {
   local assume_yes=$6
 
   cron_validate_target "$target"
-  mkdir -p "$CRON_DIR"
+  # cron starts the job in $HOME, so relative paths must be resolved now.
+  [[ "$CODEX_HOME" == /* ]] || CODEX_HOME="$PWD/$CODEX_HOME"
+  [[ "$CRON_LOG_FILE" == /* ]] || CRON_LOG_FILE="$PWD/$CRON_LOG_FILE"
 
   local crontab_file new_crontab_file cron_expr schedule_description base_id job_id runner_command
   crontab_file=$(mktemp)
@@ -4496,8 +4517,7 @@ cron_install_job_locked() {
   cron_read_current > "$crontab_file"
 
   if [[ "$schedule_type" == "custom" ]]; then
-    validate_cron_expression "$custom_expression" || die "Invalid custom cron expression '$custom_expression' (expected five fields)"
-    cron_expr="$custom_expression"
+    cron_expr=$(validate_cron_expression "$custom_expression") || die "Invalid custom cron expression '$custom_expression' (expected five fields)"
   else
     cron_expr=$(cron_expr_from_time "$schedule_type" "$time_value")
   fi
@@ -4537,6 +4557,8 @@ cron_install_job_locked() {
     printf '# END codex-auth touch %s\n' "$job_id"
   } >> "$new_crontab_file"
 
+  # The job's own redirect fails before codex-auth starts if this is missing.
+  mkdir -p "$(dirname -- "$CRON_LOG_FILE")"
   cron_install_file "$new_crontab_file"
   rm -f "$crontab_file" "$new_crontab_file"
   note "Installed codex-auth touch cron job '$job_id'"
@@ -4732,7 +4754,6 @@ cron_prompt_custom_expression() {
   fi
   reply=$(wizard_read_line "Cron fields (minute hour day-of-month month day-of-week; e.g. 30 8 * * 1,3,5)" "")
   validate_cron_expression "$reply" || die "Invalid custom cron expression '$reply' (expected five fields)"
-  printf '%s\n' "$reply"
 }
 
 cron_setup_command() {
@@ -4817,56 +4838,13 @@ cron_confirm_delete() {
 cron_delete_jobs_locked() {
   local delete_all=$1
   shift
-  local -a ids=("$@")
   local crontab_file new_crontab_file deleted_file
   crontab_file=$(mktemp)
   new_crontab_file=$(mktemp)
   deleted_file=$(mktemp)
   cron_read_current > "$crontab_file"
 
-  python3 -I -S -X utf8 - "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "${ids[@]}" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-in_path = Path(sys.argv[1])
-out_path = Path(sys.argv[2])
-deleted_path = Path(sys.argv[3])
-delete_all = sys.argv[4] == '1'
-ids = set(sys.argv[5:])
-
-lines = in_path.read_text(encoding='utf-8').splitlines() if in_path.exists() else []
-out = []
-deleted = []
-i = 0
-while i < len(lines):
-    line = lines[i]
-    match = re.match(r'^# BEGIN codex-auth touch ([A-Za-z0-9._-]+)\s*$', line)
-    if not match:
-        out.append(line)
-        i += 1
-        continue
-
-    job_id = match.group(1)
-    block = [line]
-    i += 1
-    complete = False
-    while i < len(lines):
-        block.append(lines[i])
-        if re.match(rf'^# END codex-auth touch {re.escape(job_id)}\s*$', lines[i]):
-            complete = True
-            i += 1
-            break
-        i += 1
-
-    if complete and (delete_all or job_id in ids):
-        deleted.append(job_id)
-    else:
-        out.extend(block)
-
-out_path.write_text('\n'.join(out) + ('\n' if out else ''), encoding='utf-8')
-deleted_path.write_text('\n'.join(deleted) + ('\n' if deleted else ''), encoding='utf-8')
-PY
+  cron_blocks_python delete "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "$@"
 
   if [[ ! -s "$deleted_file" ]]; then
     rm -f "$crontab_file" "$new_crontab_file" "$deleted_file"
@@ -5026,13 +5004,12 @@ update_self() {
 
   installer_args=(--bin-dir "$bin_dir")
 
-  if [[ "$(basename -- "$bin_dir")" == "bin" ]]; then
+  completion_dir=$INSTALLED_COMPLETION_DIR
+  if [[ -z "$completion_dir" && "$(basename -- "$bin_dir")" == "bin" ]]; then
     completion_dir="$parent_dir/share/bash-completion/completions"
-    if [[ -f "$completion_dir/codex-auth" ]]; then
-      installer_args+=(--completion-dir "$completion_dir")
-    else
-      installer_args+=(--skip-completions)
-    fi
+  fi
+  if [[ -n "$completion_dir" && -f "$completion_dir/codex-auth" ]]; then
+    installer_args+=(--completion-dir "$completion_dir")
   else
     installer_args+=(--skip-completions)
   fi
@@ -5176,7 +5153,7 @@ maybe_check_for_update() {
   fi
   if [[ "${CODEX_AUTH_FORCE_UPDATE_CHECK:-0}" != "1" ]]; then
     # Interactive sessions only: never prompt inside scripts, pipes, or cron.
-    [[ -t 0 && -t 2 ]] || return 0
+    [[ -t 0 && -t 1 && -t 2 ]] || return 0
   fi
   have_cmd curl || return 0
   update_check_due || return 0
@@ -5204,7 +5181,8 @@ maybe_check_for_update() {
   read -r reply || reply="n"
   case "$reply" in
     ""|y|Y|yes|YES|Yes)
-      if update_self; then
+      # A subshell, because update_self can die and the command must still run.
+      if (update_self); then
         note "Re-run your command."
         exit 0
       fi

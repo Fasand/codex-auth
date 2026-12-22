@@ -2,6 +2,15 @@
 
 Newest releases go at the top.
 
+## 0.15.1 - 2026-12-22
+
+- Cron edits hold one kernel `flock` per crontab from read to install, whichever `CODEX_HOME` they use, so two edits cannot drop each other's jobs and an interrupted setup no longer blocks later ones.
+- `cron add`, `setup` and `delete` stop without writing when the crontab cannot be read. Before, a silent failure passed for an empty crontab and the next install replaced it.
+- `cron delete` leaves a damaged managed block, and every line around it, unchanged; `cron list` names it.
+- Generated jobs put the Python interpreter's directory first on `PATH` instead of codex's (which became the current directory when codex was missing), escape `%`, use absolute home and log paths, and keep a custom schedule on one line.
+- The installer refuses destinations where the completion script would overwrite the executable, requires Python 3.8 or newer, and works on Bash 3.2 when nothing is left to install. `cron delete --all` works on Bash 3.2 too.
+- `codex-auth update` updates completions installed with `--completion-dir`. A failed automatic update no longer stops the command you ran, and piped commands never get the update prompt.
+
 ## 0.15.0 - 2026-12-14
 
 - `codex-auth add <name> --paste-callback` signs in with the browser on any machine (over Tailscale, from a phone) when device-code login is not available. Open the printed sign-in URL there; the browser ends on an error page at `http://localhost:1455/auth/callback?code=...`; paste that URL back and codex-auth forwards it to the login server on this machine. It accepts only a localhost callback URL with a code and state.

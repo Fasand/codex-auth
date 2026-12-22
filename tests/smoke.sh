@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.0"
+EXPECTED_VERSION="0.15.1"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -64,7 +64,7 @@ crontab_file=${CODEX_AUTH_FAKE_CRONTAB_FILE:?}
 case "${1:-}" in
   -l)
     [[ $# -eq 1 ]] || exit 2
-    [[ -f "$crontab_file" ]] || exit 1
+    [[ -f "$crontab_file" ]] || { echo "no crontab for $(id -un)" >&2; exit 1; }
     cat "$crontab_file"
     ;;
   "")
@@ -602,7 +602,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-14"
+  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-22"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -1841,30 +1841,189 @@ test_cron_add_lists_and_deletes_managed_touch_job() {
   assert_not_contains "$crontab_body" "daily-0830-all"
 }
 
-test_cron_command_keeps_codex_symlink_directory_in_path() {
-  local home_dir fake_crontab_dir crontab_file command_dir command_dir_physical real_dir real_dir_physical output crontab_body
-  home_dir=$(mktemp -d)
-  crontab_file=$(mktemp)
-  fake_crontab_dir=$(make_fake_crontab_dir)
-  command_dir=$(mktemp -d)
-  real_dir=$(mktemp -d)
-  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
-  cat > "$real_dir/codex.js" <<'SCRIPT'
-#!/usr/bin/env node
-SCRIPT
-  chmod +x "$real_dir/codex.js"
-  ln -s "$real_dir/codex.js" "$command_dir/codex"
-  command_dir_physical=$(CDPATH= cd -- "$command_dir" && pwd -P)
-  real_dir_physical=$(CDPATH= cd -- "$real_dir" && pwd -P)
-
-  output=$(PATH="$fake_crontab_dir:$command_dir:$PATH" CODEX_HOME="$home_dir" CODEX_AUTH_FAKE_CRONTAB_FILE="$crontab_file" NO_COLOR=1 /bin/bash "$ROOT_DIR/bin/codex-auth" cron add --time 08:30 --yes 2>&1)
-
-  assert_contains "$output" "Installed codex-auth touch cron job 'daily-0830-all'"
-  crontab_body=$(cat "$crontab_file")
-  assert_contains "$crontab_body" "PATH=$command_dir_physical:"
-  assert_not_contains "$crontab_body" "PATH=$real_dir_physical:"
-  assert_not_contains "$crontab_body" "CODEX_AUTH_CODEX_BIN="
+# Everything a cron test needs: a home with one profile, a fake crontab, a CLI.
+setup_cron_fixture() {
+  HOME=$(mktemp -d)
+  export HOME NO_COLOR=1 CODEX_AUTH_FAKE_CRONTAB_FILE="$HOME/crontab"
+  export CODEX_HOME="$HOME/.codex"
+  export PATH="$(make_fake_crontab_dir):$PATH"
+  create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha
+  cli="$ROOT_DIR/bin/codex-auth"
 }
+
+test_cron_edits_from_different_homes_share_one_lock() (
+  setup_cron_fixture
+  local n holder output pids=()
+  printf '5 4 * * * echo keep\n' > "$HOME/crontab"
+  # A slow read: without a shared lock the last writer drops the other jobs.
+  sed 's/^    cat "$crontab_file"/&; sleep 0.3/' "$(command -v crontab)" > "$HOME/slow" && cat "$HOME/slow" > "$(command -v crontab)"
+  for n in 1 2 3; do
+    create_profile_fixture "$HOME/home$n" alpha alpha@example.com acct_alpha
+    # A lock directory left by an interrupted older version must not matter.
+    mkdir "$HOME/home$n/accounts/cron.lock"
+    CODEX_HOME="$HOME/home$n" /bin/bash "$cli" cron add --time 08:30 --id "job$n" --yes >/dev/null 2>&1 &
+    pids+=("$!")
+  done
+  for n in "${pids[@]}"; do wait "$n" || fail "a concurrent cron add failed"; done
+  [[ $(grep -c '^# BEGIN codex-auth touch job[123]$' "$HOME/crontab") -eq 3 ]] || fail "concurrent cron adds lost a job: $(cat "$HOME/crontab")"
+  assert_contains "$(cat "$HOME/crontab")" "echo keep"
+
+  # An override file is its own lock, freed by the kernel when the holder dies.
+  export CODEX_AUTH_CRONTAB_FILE="$HOME/override"
+  python3 -I -S -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").write("held"); time.sleep(30)' "$HOME/override" "$HOME/held" &
+  holder=$!
+  wait_for_file "$HOME/held" || fail "lock holder did not start"
+  ! output=$(CODEX_AUTH_LOCK_WAIT=0 /bin/bash "$cli" cron add --time 08:30 --yes 2>&1) || fail "cron add ignored a held crontab lock"
+  assert_contains "$output" "Another codex-auth cron edit is running"
+  [[ ! -s "$HOME/override" ]] || fail "cron add wrote without the lock"
+  kill -9 "$holder"; wait "$holder" 2>/dev/null || true
+  CODEX_AUTH_LOCK_WAIT=0 /bin/bash "$cli" cron add --time 08:30 --yes >/dev/null 2>&1 || fail "the lock outlived its holder"
+  [[ $(grep -c BEGIN "$HOME/override") -eq 1 ]] || fail "expected one job in the override file"
+)
+
+test_cron_aborts_on_any_crontab_read_failure() (
+  setup_cron_fixture
+  local failure output
+  for failure in 'exit 1' 'exit 75' 'echo "no crontab for me" >&2; exit 2' 'echo partial; echo "no crontab for me" >&2; exit 1'; do
+    printf '#!/usr/bin/env bash\nif [[ "$1" == -l ]]; then %s; fi\necho written > "%s"\n' "$failure" "$HOME/written" > "$(command -v crontab)"
+    ! output=$(/bin/bash "$cli" cron add --time 08:30 --yes 2>&1) || fail "cron add accepted a failed read: $failure"
+    assert_contains "$output" "Could not read the current crontab"
+    ! /bin/bash "$cli" cron delete --all --yes >/dev/null 2>&1 || fail "cron delete accepted a failed read: $failure"
+    [[ ! -e "$HOME/written" ]] || fail "the crontab was replaced after a failed read: $failure"
+  done
+)
+
+test_cron_delete_keeps_everything_outside_intact_blocks() (
+  setup_cron_fixture
+  local output
+  # A form feed and a Latin-1 byte: lines we do not own must stay byte for byte.
+  printf '1 1 * * * echo a\fb \351\n# BEGIN codex-auth touch damaged\n2 2 * * * echo damaged\n3 3 * * * echo user\n' > "$HOME/head"
+  printf '# BEGIN codex-auth touch mixed\n4 4 * * * echo job\n5 5 * * * echo user2\n# END codex-auth touch mixed\n6 6 * * * echo no-newline' > "$HOME/tail"
+  { cat "$HOME/head"; printf '# BEGIN codex-auth touch %s\n# target: --all\n7 7 * * * echo managed\n# END codex-auth touch %s\n' good good damaged damaged; cat "$HOME/tail"; } > "$HOME/crontab"
+
+  output=$(/bin/bash "$cli" cron list 2>&1)
+  assert_contains "$output" "good"
+  assert_contains "$output" "left damaged cron block 'damaged' alone"
+  assert_contains "$output" "left damaged cron block 'mixed' alone"
+  /bin/bash "$cli" cron delete --all --yes >/dev/null 2>&1 || fail "cron delete --all failed"
+  cat "$HOME/head" "$HOME/tail" | cmp - "$HOME/crontab" || fail "cron delete changed lines outside intact blocks"
+)
+
+test_cron_job_line_runs_under_cron() (
+  setup_cron_fixture
+  local line output python_dir
+  mkdir "$HOME/100% dir"
+  cd "$HOME/100% dir"
+  create_profile_fixture "$PWD/rel" alpha alpha@example.com acct_alpha
+  # No codex anywhere: the job does not run it. Paths are relative, the log's
+  # directory is missing and the schedule is split over two lines.
+  output=$(CODEX_AUTH_CODEX_BIN=no-such-codex CODEX_HOME=rel CODEX_AUTH_CRON_LOG_FILE=logs/a%b.log \
+    /bin/bash "$cli" cron add --schedule $'30 8\n* *   1,3' --yes 2>&1) || fail "cron add failed: $output"
+  line=$(grep '^30 8' "$HOME/crontab") || fail "no schedule line: $(cat "$HOME/crontab")"
+  [[ "$line" == "30 8 * * 1,3 "* ]] || fail "schedule was not normalized: $line"
+  python_dir=$(python3 -I -S -c 'import os, sys; print(os.path.dirname(sys.executable))')
+  [[ ! -x "$python_dir/python3" ]] || assert_contains "$line" "PATH=$python_dir:"
+  assert_not_contains "$line" "PATH=.:"
+  # What cron does: an unescaped % ends the command, \% becomes %.
+  line=$(python3 -I -S - "$line" <<'PY'
+import re
+import sys
+command = sys.argv[1].split(None, 5)[5]
+print(re.split(r'(?<!\\)%', command)[0].replace(r'\%', '%'))
+PY
+)
+  (cd / && env -i HOME="$HOME" /bin/sh -c "$line") || true
+  assert_contains "$(cat "$HOME/100% dir/logs/a%b.log")" "START codex-auth refresh-tokens --all (job=custom-all)"
+  assert_not_contains "$(cat "$HOME/100% dir/logs/a%b.log")" "Unknown profile"
+
+  cp "$HOME/crontab" "$HOME/before"
+  ! output=$(CODEX_AUTH_CRON_PATH=:/usr/bin /bin/bash "$cli" cron add --time 08:30 --yes 2>&1) || fail "accepted an empty PATH entry"
+  assert_contains "$output" "must be absolute"
+  ! CODEX_AUTH_CRON_LOG_FILE=$'/tmp/a\nb' /bin/bash "$cli" cron add --time 08:30 --yes >/dev/null 2>&1 || fail "accepted a line break in the job"
+  cmp "$HOME/before" "$HOME/crontab" || fail "a refused cron add changed the crontab"
+)
+
+test_installer_refuses_colliding_destinations() (
+  local dir output args
+  dir=$(mktemp -d)
+  export PATH="$(make_stub_codex_dir):$PATH"
+  mkdir "$dir/bin" && ln -s bin "$dir/link"
+  for args in "$dir/bin" "$dir/link" "$dir/bin/../bin" "$dir/bin/codex-auth"; do
+    ! output=$(bash "$ROOT_DIR/install.sh" --bin-dir "$dir/bin" --completion-dir "$args" 2>&1) || fail "installer accepted colliding --completion-dir $args"
+    assert_contains "$output" "--completion-dir"
+    [[ ! -f "$dir/bin/codex-auth" && ! -f "$dir/bin/codex-auth/codex-auth" ]] || fail "installer wrote a file before refusing $args"
+    [[ ! -d "$dir/bin/codex-auth" ]] || rmdir "$dir/bin/codex-auth"
+  done
+)
+
+test_installer_requires_a_supported_python() (
+  local stub output
+  stub=$(make_stub_codex_dir)
+  # A python3 that fails the version check, like 3.7 or the macOS placeholder.
+  printf '#!/bin/sh\nexit 1\n' > "$stub/python3" && chmod +x "$stub/python3"
+  ! output=$(PATH="$stub:$PATH" bash "$ROOT_DIR/install.sh" --check-deps --skip-completions 2>&1) || fail "installer accepted an unsupported python3"
+  assert_contains "$output" "3.8 or newer required"
+)
+
+test_installer_works_with_nothing_left_to_install() (
+  # Bash 3.2 with set -u treats expanding an empty array as an error.
+  local stub cmd
+  stub=$(make_stub_codex_dir)
+  for cmd in brew fzf; do printf '#!/bin/sh\n' > "$stub/$cmd" && chmod +x "$stub/$cmd"; done
+  PATH="$stub:$PATH" /bin/bash "$ROOT_DIR/install.sh" --prefix "$(mktemp -d)" --skip-completions >/dev/null || fail "installer failed with every dependency present"
+)
+
+test_update_reuses_a_custom_completion_dir() (
+  local dir remote
+  dir=$(mktemp -d)
+  remote=$(make_remote_release_fixture 9.9.9)
+  echo '# new completion' >> "$remote/completions/codex-auth.bash"
+  export PATH="$(make_stub_codex_dir):$PATH"
+  cd "$dir"
+  bash "$ROOT_DIR/install.sh" --bin-dir tools --completion-dir "my 'comp" >/dev/null
+  cd /
+  CODEX_AUTH_INSTALL_FROM="file://$remote" "$dir/tools/codex-auth" update >/dev/null 2>&1 || fail "update failed"
+  cmp "$remote/completions/codex-auth.bash" "$dir/my 'comp/codex-auth" || fail "update left the custom completion on the old version"
+  grep -q "^INSTALLED_COMPLETION_DIR=.*comp" "$dir/tools/codex-auth" || fail "update forgot the completion directory"
+)
+
+test_failed_automatic_update_still_runs_the_command() (
+  local home_dir remote output
+  home_dir=$(mktemp -d)
+  remote=$(mktemp -d)
+  echo 9.9.9 > "$remote/VERSION" # and no install.sh to download
+  create_profile_fixture "$home_dir" alpha alpha@example.com acct_alpha
+  mkdir "$home_dir/bin" && cp "$ROOT_DIR/bin/codex-auth" "$home_dir/bin/"
+  output=$(printf 'y\n' | NO_COLOR=1 CODEX_HOME="$home_dir" CODEX_AUTH_NO_UPDATE_CHECK=0 CODEX_AUTH_FORCE_UPDATE_CHECK=1 CODEX_AUTH_INSTALL_FROM="file://$remote" "$home_dir/bin/codex-auth" list 2>&1) || fail "list failed after a failed update: $output"
+  assert_contains "$output" "Failed to download installer"
+  assert_contains "$output" "Update failed"
+  assert_contains "$output" "PROFILE"
+)
+
+test_update_check_stays_quiet_when_stdout_is_piped() (
+  local home_dir remote
+  home_dir=$(mktemp -d)
+  remote=$(make_remote_release_fixture 9.9.9)
+  create_profile_fixture "$home_dir" alpha alpha@example.com acct_alpha
+  mkdir "$home_dir/bin" && cp "$ROOT_DIR/bin/codex-auth" "$home_dir/bin/"
+  # stdin and stderr are a terminal, stdout is a pipe: codex-auth list | cat
+  CODEX_HOME="$home_dir" CODEX_AUTH_NO_UPDATE_CHECK=0 CODEX_AUTH_INSTALL_FROM="file://$remote" \
+    python3 -I -S - "$home_dir/bin/codex-auth" <<'PY' || fail "a piped command got the update prompt"
+import os
+import pty
+import subprocess
+import sys
+
+master, slave = pty.openpty()
+os.write(master, b'n\n')
+result = subprocess.run([sys.argv[1], 'list'], stdin=slave, stdout=subprocess.PIPE, stderr=slave, timeout=30)
+os.write(slave, b'END')
+seen = b''
+while b'END' not in seen:
+    seen += os.read(master, 4096)
+raise SystemExit(result.returncode or b'PROFILE' not in result.stdout or b'is available' in seen)
+PY
+)
 
 test_cron_refuses_to_overwrite_when_crontab_cannot_be_read() {
   local home_dir stub_codex_dir failing_crontab_dir output status=0
@@ -2555,7 +2714,7 @@ test_python_helpers_ignore_modules_in_the_working_directory() {
     echo "note: python3 -m venv unavailable; skipped the site-packages check" >&2
   fi
   # Every embedded helper runs isolated, including paths this test does not reach.
-  ! grep -n 'python3' "$ROOT_DIR/bin/codex-auth" | grep -v 'python3 -I -S -X utf8 - \|require_cmd python3' || fail "found a python3 call without -I -S -X utf8"
+  ! grep -n 'python3' "$ROOT_DIR/bin/codex-auth" | grep -v 'python3 -I -S -X utf8 - \|require_cmd python3\|(command -v python3)\|, '\''python3'\'')' || fail "found a python3 call without -I -S -X utf8"
 }
 
 test_list_works_with_minimal_path() {
@@ -3378,7 +3537,16 @@ main() {
   test_home_refuses_a_different_login
   test_home_reset_rechecks_login_after_usage
   test_cron_add_lists_and_deletes_managed_touch_job
-  test_cron_command_keeps_codex_symlink_directory_in_path
+  test_cron_edits_from_different_homes_share_one_lock
+  test_cron_aborts_on_any_crontab_read_failure
+  test_cron_delete_keeps_everything_outside_intact_blocks
+  test_cron_job_line_runs_under_cron
+  test_installer_refuses_colliding_destinations
+  test_installer_requires_a_supported_python
+  test_installer_works_with_nothing_left_to_install
+  test_update_reuses_a_custom_completion_dir
+  test_failed_automatic_update_still_runs_the_command
+  test_update_check_stays_quiet_when_stdout_is_piped
   test_cron_refuses_to_overwrite_when_crontab_cannot_be_read
   test_cron_delete_preserves_unrelated_lines_after_malformed_managed_block
   test_cron_add_supports_specific_profile_and_custom_schedule
