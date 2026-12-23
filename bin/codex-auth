@@ -4068,7 +4068,7 @@ cron_with_lock() {
   ensure_dirs
   local path="${CODEX_AUTH_CRONTAB_FILE:-}"
   if [[ -z "$path" ]]; then
-    path=$(python3 -I -S -c 'import os, pwd; print(pwd.getpwuid(os.geteuid()).pw_dir)' 2>/dev/null) || die "Could not find your home directory in the user database"
+    path=$(python3 -I -S -X utf8 - <<<'import os, pwd; print(pwd.getpwuid(os.geteuid()).pw_dir)' 2>/dev/null) || die "Could not find your home directory in the user database"
     path="$path/.codex-auth-cron.lock"
   fi
   (

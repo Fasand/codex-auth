@@ -500,7 +500,7 @@ bin_dir=$(CDPATH= cd -- "$bin_dir" && pwd -P)
 [[ ! -d "$bin_dir/codex-auth" ]] || die "$bin_dir/codex-auth is a directory; choose another --bin-dir"
 if [[ $skip_completions -eq 0 ]]; then
   # Resolved before it is created, so a refusal leaves nothing behind.
-  completion_dir=$(python3 -I -S -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$completion_dir")
+  completion_dir=$(python3 -I -S -X utf8 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$completion_dir")
   [[ "$completion_dir/" != "$bin_dir/codex-auth/"* ]] || die "--completion-dir cannot be inside $bin_dir/codex-auth, where the executable goes"
   mkdir -p "$completion_dir"
   [[ ! "$bin_dir" -ef "$completion_dir" ]] || die "The executable and the completion script would both be $bin_dir/codex-auth; choose another --completion-dir"
