@@ -3740,6 +3740,64 @@ PY
   done
 }
 
+test_stopping_a_refresh_never_costs_the_login() (
+  setup_home_profiles
+  python3 -I -S - "$cli" "$profiles/beta/auth.json" <<'PY' || fail "stopping a refresh cost the login"
+import json, os, signal, socket, subprocess, sys, time
+from pathlib import Path
+
+cli, auth = sys.argv[1], Path(sys.argv[2])
+server = socket.create_server(('127.0.0.1', 0))
+server.settimeout(20)
+
+
+def refresh(scheme):
+    env = dict(os.environ, CODEX_AUTH_TOKEN_URL=f'{scheme}://127.0.0.1:{server.getsockname()[1]}/token')
+    proc = subprocess.Popen([cli, 'refresh-tokens', '--force', 'beta'], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    conn = server.accept()[0]
+    conn.settimeout(20)
+    return proc, conn, conn.recv(65536)
+
+
+def records():
+    return list(auth.parent.glob('auth.json.rotated.*'))
+
+
+# Stopped during the TLS handshake: nothing was sent, so nothing may stay blocked.
+proc, conn, _ = refresh('https')
+assert records(), 'no reservation before connecting'
+os.killpg(proc.pid, signal.SIGTERM)
+time.sleep(0.5)
+conn.close()
+proc.wait(20)
+assert not records(), 'a stopped connection left the login blocked'
+
+# Stopped after the token was sent: the reply is still saved.
+proc, conn, request = refresh('http')
+while b'refresh_token' not in request:
+    request += conn.recv(65536)
+os.killpg(proc.pid, signal.SIGTERM)
+time.sleep(0.5)
+tokens = dict(json.loads(auth.read_text())['tokens'], refresh_token='rt_after_stop')
+body = json.dumps(tokens).encode()
+try:
+    conn.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+except OSError:
+    pass
+conn.close()
+proc.wait(20)
+saved = ''
+for _ in range(50):
+    saved = json.loads(auth.read_text())['tokens']['refresh_token']
+    if saved == 'rt_after_stop':
+        break
+    time.sleep(0.1)
+assert saved == 'rt_after_stop', 'the reply was lost'
+assert not records(), 'a saved reply left the login blocked'
+PY
+)
+
 test_refresh_token_is_sent_only_once() (
   setup_home_profiles
   local output answer live profile record
@@ -4108,6 +4166,7 @@ main() {
   test_touch_keeps_a_login_made_meanwhile
   test_interrupted_home_move_can_be_finished
   test_refresh_token_is_sent_only_once
+  test_stopping_a_refresh_never_costs_the_login
   test_refresh_installs_only_its_own_login
   test_refresh_sends_the_newer_chain_and_respects_a_logout
   test_refresh_batch_isolates_broken_and_duplicate_profiles
