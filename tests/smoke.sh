@@ -1951,8 +1951,7 @@ test_installer_refuses_colliding_destinations() (
   for args in "$dir/bin" "$dir/link" "$dir/bin/../bin" "$dir/bin/codex-auth"; do
     ! output=$(bash "$ROOT_DIR/install.sh" --bin-dir "$dir/bin" --completion-dir "$args" 2>&1) || fail "installer accepted colliding --completion-dir $args"
     assert_contains "$output" "--completion-dir"
-    [[ ! -f "$dir/bin/codex-auth" && ! -f "$dir/bin/codex-auth/codex-auth" ]] || fail "installer wrote a file before refusing $args"
-    [[ ! -d "$dir/bin/codex-auth" ]] || rmdir "$dir/bin/codex-auth"
+    [[ ! -e "$dir/bin/codex-auth" ]] || fail "a refused install left $dir/bin/codex-auth behind"
   done
 )
 
@@ -3528,7 +3527,8 @@ JSON
 
 # A source named with --from or CODEX_AUTH_INSTALL_FROM wins over the checkout.
 test_installer_uses_the_named_source_from_a_checkout() {
-  local source_dir prefix how
+  local source_dir prefix how PATH=$PATH
+  PATH="$(make_stub_codex_dir):$PATH"
   source_dir=$(mktemp -d)
   mkdir -p "$source_dir/bin" "$source_dir/completions"
   printf '#!/usr/bin/env bash\necho named-source\n' > "$source_dir/bin/codex-auth"
@@ -3545,6 +3545,10 @@ test_installer_uses_the_named_source_from_a_checkout() {
   prefix=$(mktemp -d)
   bash "$ROOT_DIR/install.sh" --prefix "$prefix" --skip-completions >/dev/null 2>&1
   cmp -s "$ROOT_DIR/bin/codex-auth" "$prefix/bin/codex-auth" || fail "installer did not use the checkout by default"
+
+  # update runs a downloaded copy from /tmp: files planted there are no checkout.
+  cp "$ROOT_DIR/install.sh" "$source_dir/codex-auth-install.a1b2c3"
+  assert_contains "$(bash "$source_dir/codex-auth-install.a1b2c3" --check-deps --skip-completions 2>&1)" ", remote)"
 }
 
 main() {
