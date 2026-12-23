@@ -3652,8 +3652,8 @@ refresh_tokens_python() {
     "${CODEX_AUTH_TOKEN_URL:-$DEFAULT_TOKEN_URL}" \
     "${CODEX_AUTH_OAUTH_CLIENT_ID:-$DEFAULT_OAUTH_CLIENT_ID}" \
     "$DEFAULT_REFRESH_TOKENS_MIN_VALID_SECONDS" "$snapshot_path" <<'PY'
+import http.client
 import os
-import socket
 import subprocess
 import tempfile
 import urllib.error
@@ -3706,9 +3706,15 @@ def codex_is_running(home):
         return subprocess.run(['pgrep', '-x', 'codex'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     for proc in Path('/proc').glob('[0-9]*'):
         try:
-            if proc.stat().st_uid != os.getuid() or (proc / 'comm').read_text().strip() != 'codex':
+            status = dict(l.split(':', 1) for l in (proc / 'status').read_text().splitlines() if ':' in l)
+            if status['Name'].strip() != 'codex' or int(status['Uid'].split()[0]) != os.getuid():
                 continue
+        except (OSError, KeyError, ValueError):
+            continue  # it ended meanwhile
+        try:
             env = dict(item.partition(b'=')[::2] for item in (proc / 'environ').read_bytes().split(b'\0'))
+        except PermissionError:
+            return True  # a hardened Codex hides its home
         except OSError:
             continue
         used = env.get(b'CODEX_HOME') or os.path.join(env.get(b'HOME', b''), b'.codex')
@@ -3760,6 +3766,26 @@ DEAD = {
     'refresh_token_invalidated': 'the refresh token was revoked',
     'invalid_grant': 'the refresh token is no longer valid',
 }
+# Until the request itself is written, the token cannot have reached the server:
+# offline, no route, a TLS or proxy failure.
+sent = connecting = False
+plain_send = http.client.HTTPConnection.send
+
+
+def tracked_send(self, payload):
+    global sent, connecting
+    if self.sock is None:
+        connecting = True  # a proxy handshake sends too, but not the token
+        try:
+            self.connect()
+        finally:
+            connecting = False
+    if not connecting:
+        sent = True
+    plain_send(self, payload)
+
+
+http.client.HTTPConnection.send = tracked_send
 try:
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read())
@@ -3776,10 +3802,9 @@ except urllib.error.HTTPError as exc:
         release()
         sys.exit(f"Token refresh{label} was refused ({exc.code}); {kept}, it can be tried again")
     sys.exit(f"Token refresh{label} failed ({exc.code}){': ' + reason if reason else ''}; {kept}")
-except Exception as exc:
+except Exception:
     # A redirect can fail to connect after the first server received the POST.
-    if (isinstance(exc, urllib.error.URLError) and not hasattr(req, 'redirect_dict')
-            and isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror))):
+    if not sent:
         release()
         sys.exit(f"Token refresh{label} could not connect; nothing sent")
     sys.exit(f"Token refresh{label} interrupted or unreadable; {kept}")
@@ -4082,20 +4107,21 @@ touch_one_profile() {
     fi
     exec_home=${auth%/*}
   else
-    # Codex would send a token that may be spent already.
-    if ! auth_python "$profile_name" "$TOUCH_BEFORE" "" auto "$auth" <<'PY'
-home_recovery_path(Path(sys.argv[5]))
-PY
-    then
-      rm -f "$TOUCH_BEFORE"
-      return 1
-    fi
     # Called under `if`, so errexit is off here: check the switch by its result.
     (switch_profile "$profile_name" >/dev/null 2>&1) || true
     if ! cmp -s "$AUTH_FILE" "$auth" \
       || [[ "$(cat "$CURRENT_PROFILE_FILE" 2>/dev/null)" != "$profile_name" ]]; then
       rm -f "$TOUCH_BEFORE"
       note "Could not switch to '$profile_name'; not running codex"
+      return 1
+    fi
+    # After the switch, which can bring in a newer live login: Codex would send
+    # its token, and that may be spent already.
+    if ! auth_python "$profile_name" "$AUTH_FILE" "" auto "$auth" <<'PY'
+home_recovery_path(Path(sys.argv[5]))
+PY
+    then
+      rm -f "$TOUCH_BEFORE"
       return 1
     fi
   fi
