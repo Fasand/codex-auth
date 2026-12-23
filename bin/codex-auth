@@ -2,6 +2,8 @@
 set -euo pipefail
 
 APP_VERSION="0.15.6"
+# install.sh records the completion directory here, so update can reuse it.
+INSTALLED_COMPLETION_DIR=""
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -107,7 +109,7 @@ Environment:
   CODEX_AUTH_PRICING_CACHE_PATH  Override cached pricing file path
   CODEX_AUTH_PRICING_CACHE_TTL_SECONDS  Override pricing cache TTL (default: 604800)
   CODEX_AUTH_SESSION_STATS_CACHE_PATH  Override parsed session stats cache path
-  CODEX_AUTH_CODEX_BIN    Override codex executable used by add/touch/cron
+  CODEX_AUTH_CODEX_BIN    Override codex executable used by add/touch
   CODEX_AUTH_TOKEN_URL    Override OAuth token endpoint for refresh-tokens
   CODEX_AUTH_OAUTH_CLIENT_ID  Override OAuth client id used by refresh-tokens
   CODEX_AUTH_REFRESH_TOKENS_MIN_VALID_SECONDS
@@ -142,6 +144,25 @@ require_cmd() {
   have_cmd "$1" || die "Required command not found: $1"
 }
 
+# Take a kernel flock on an open fd, waiting up to CODEX_AUTH_LOCK_WAIT seconds.
+flock_fd() {
+  python3 -I -S -X utf8 - "$1" "${CODEX_AUTH_LOCK_WAIT:-60}" <<'PY'
+import fcntl
+import sys
+import time
+
+deadline = time.monotonic() + float(sys.argv[2])
+while True:
+    try:
+        fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            raise SystemExit(1)
+        time.sleep(0.2)
+PY
+}
+
 # One lock for every command that changes live or saved auth (switch, save,
 # add, touch, refresh-tokens, list, refresh, reset, rename, remove), so none of them
 # can interleave and lose a rotated refresh token (SP-2629). A kernel flock on
@@ -155,26 +176,13 @@ ADD_HOME=""
 ADD_OUTGOING=""
 TOUCH_ARMED=0
 TOUCH_CHILD=""
+TOUCH_BEFORE=""
 acquire_auth_lock() {
   [[ $AUTH_LOCK_HELD -eq 0 ]] || return 0
   ensure_dirs
   local path="$ACCOUNTS_DIR/auth.lock"
   exec 9>>"$path"
-  python3 -I -S -X utf8 - "${CODEX_AUTH_LOCK_WAIT:-60}" <<'PY' || die "Another codex-auth command is changing auth; try again when it finishes (lock: $path)"
-import fcntl
-import sys
-import time
-
-deadline = time.monotonic() + float(sys.argv[1])
-while True:
-    try:
-        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except BlockingIOError:
-        if time.monotonic() >= deadline:
-            raise SystemExit(1)
-        time.sleep(0.2)
-PY
+  flock_fd 9 || die "Another codex-auth command is changing auth; try again when it finishes (lock: $path)"
   AUTH_LOCK_HELD=1
   trap 'on_exit' EXIT
   trap 'exit 130' INT
@@ -197,6 +205,7 @@ on_exit() {
     TOUCH_CHILD=""
   fi
   [[ $TOUCH_ARMED -eq 0 ]] || touch_restore || true
+  [[ -z "$TOUCH_BEFORE" ]] || rm -f "$TOUCH_BEFORE"
   if [[ -n "$ADD_INCOMING" ]]; then
     # Both recovery paths are siblings of auth.json. Never copy on rollback.
     if [[ -f "$AUTH_FILE" && ( -z "$ADD_STASH" || -f "$ADD_STASH" ) ]]; then
@@ -214,7 +223,8 @@ PY
     if [[ -s "$ADD_INCOMING" ]]; then
       chmod 600 "$ADD_INCOMING" || note "Could not restrict permissions on $ADD_INCOMING"
       # A completed login can invalidate the stash even before login status runs.
-      if [[ -n "$ADD_HOME" && -f "$ADD_STASH" ]] && live_auth_matches_profile "$ADD_INCOMING" "$ADD_STASH" default; then
+      if [[ -f "$ADD_STASH" ]] && auth_is_usable "$ADD_INCOMING" login \
+        && live_auth_matches_profile "$ADD_INCOMING" "$ADD_STASH" default; then
         if ! mv -f "$ADD_INCOMING" "$AUTH_FILE"; then
           note "Could not activate renewed default login; kept at $ADD_INCOMING"
           return 1
@@ -270,6 +280,40 @@ style_text() {
 
 ensure_dirs() {
   mkdir -p "$PROFILES_DIR"
+  # Snapshots saved by older versions can be world readable; close the folder.
+  chmod 700 "$ACCOUNTS_DIR" "$PROFILES_DIR" || note "Could not make $ACCOUNTS_DIR private"
+}
+
+# True for a file codex can log in with. "login" asks for what a fresh sign-in
+# must have: an access token and a refresh token.
+auth_is_usable() {
+  python3 -I -S -X utf8 - "$1" "${2:-any}" 2>/dev/null <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as handle:
+    auth = json.load(handle)
+tokens = auth.get('tokens') or {}
+pair = [isinstance(tokens.get(k), str) and bool(tokens[k].strip()) for k in ('access_token', 'refresh_token')]
+if sys.argv[2] == 'login':
+    sys.exit(not all(pair))
+# An API key or another credential type counts too.
+other = [k for k, v in auth.items() if v and k not in ('tokens', 'auth_mode', 'last_refresh')]
+sys.exit(not (any(pair) or other))
+PY
+}
+
+# Put a copy of $1 at $2 in one step: private from the first byte, and $2 keeps
+# its old content if anything fails. With $3, the copy must be a usable login.
+replace_private() {
+  local staged
+  [[ ! -d "$2" ]] || return 1
+  staged=$(mktemp "$2.tmp.XXXXXX") || return 1
+  if cp "$1" "$staged" && { [[ -z "${3:-}" ]] || auth_is_usable "$staged"; } && mv -f "$staged" "$2"; then
+    return 0
+  fi
+  rm -f "$staged"
+  return 1
 }
 
 require_auth_file() {
@@ -372,7 +416,7 @@ auth_python() {
   if [[ "$auth_path" == "$HOMES_DIR/$profile_name/auth.json" ]]; then
     expected=$(profile_meta_path "$profile_name")
     scope=home
-  elif [[ "$scope" == auto && -n "$expected" && -L "${expected%/*}/auth.json" ]]; then
+  elif [[ ( "$scope" == auto || "$scope" == maybe ) && -n "$expected" && -L "${expected%/*}/auth.json" ]]; then
     # Copies checked by add and touch must satisfy the home's identity check too.
     scope=home
   fi
@@ -385,8 +429,16 @@ import sys
 from pathlib import Path
 
 profile_name, auth_path, expected, scope = sys.argv[1:5]
-original = Path(auth_path).read_bytes()
-obj = json.loads(original)
+# Messages end up in logs and in usage.json, and an exception text can quote a
+# request header: show only what kind of error it was.
+sys.excepthook = lambda kind, *_: print(f"Unexpected error ({kind.__name__})", file=sys.stderr)
+try:
+    original = Path(auth_path).read_bytes()
+    obj = json.loads(original)
+except (OSError, ValueError):
+    sys.exit(f"Cannot read the login in {auth_path}")
+if not isinstance(obj, dict) or not isinstance(obj.get('tokens') or {}, dict):
+    sys.exit(f"Not a Codex login: {auth_path}")
 tokens = obj.get('tokens') or {}
 
 def jwt_claims(token):
@@ -429,6 +481,8 @@ def matching_keys(left, right):
     return common
 
 if expected:
+    if scope == 'snapshot' and not tokens and obj.get('OPENAI_API_KEY'):
+        sys.exit(3)  # An API key is another credential, not an unclear login.
     try:
         meta = json.loads(Path(expected).read_text())
     except (OSError, ValueError):
@@ -453,6 +507,9 @@ if expected:
         saved = previous.get('account_id')
     if account and saved and account != saved:
         sys.exit(3 if scope == 'snapshot' else mismatch)
+
+def names_user(saved_tokens):
+    return any(user_claims(jwt_claims(saved_tokens.get(k))) for k in ('id_token', 'access_token'))
 
 def checked_claims(tokens):
     id_claims = jwt_claims(tokens.get('id_token'))
@@ -492,7 +549,14 @@ def checked_claims(tokens):
         prior.update(old_access)
     # A Team account ID identifies the workspace, not the user.
     verified = matching_keys(user, prior)
-    legacy = scope in ('auto', 'snapshot')
+    # "maybe" also accepts a login in the same workspace that names no user.
+    legacy = scope in ('auto', 'snapshot', 'maybe')
+    if legacy and scope != 'maybe' and not verified:
+        try:
+            held = json.loads(Path(expected).with_name('auth.json').read_text())['tokens']
+            legacy = not names_user(held)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # No saved login to compare with.
     if not verified and (not legacy or not (account and saved)):
         sys.exit(mismatch)
     # Only legacy snapshots may use an opaque access token.
@@ -572,9 +636,15 @@ write_meta_file() {
   local profile_name=$1
   local auth_path=$2
   local meta_path=$3
-  local meta
+  local meta staged
   meta=$(extract_meta_json "$profile_name" "$auth_path") || return 1
-  printf '%s\n' "$meta" > "$meta_path"
+  # A home renewal needs this record: never leave it half written.
+  staged=$(mktemp "$meta_path.tmp.XXXXXX") || return 1
+  if printf '%s\n' "$meta" > "$staged" && mv -f "$staged" "$meta_path"; then
+    return 0
+  fi
+  rm -f "$staged"
+  return 1
 }
 
 # Only legacy snapshots may fall back to matching the account ID alone.
@@ -634,7 +704,7 @@ for path in files:
             obj = json.loads(line)
         except Exception:
             continue
-        payload = obj.get('payload') if obj.get('type') == 'event_msg' else None
+        payload = obj.get('payload') if isinstance(obj, dict) and obj.get('type') == 'event_msg' else None
         if not isinstance(payload, dict) or payload.get('type') != 'token_count':
             continue
         info = payload.get('info') or {}
@@ -685,6 +755,7 @@ refresh_usage_python() {
   local profile_name=${5:-}
   auth_python "$profile_name" "$auth_path" "${6:-}" user "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
 import os
+import re
 import urllib.error
 import urllib.request
 
@@ -693,6 +764,28 @@ access_token = tokens.get('access_token')
 account_id = tokens.get('account_id')
 if not access_token or not account_id:
     raise SystemExit('Missing access_token or account_id in auth snapshot')
+
+
+def number(value):
+    try:
+        parsed = float(value)
+        return None if parsed - parsed != 0 else int(parsed) if parsed.is_integer() else parsed  # no inf or nan
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def with_valid_windows(data):
+    # One odd field must not cost the rest of the reply.
+    rate = data['rate_limit'] = dict(data['rate_limit']) if isinstance(data.get('rate_limit'), dict) else {}
+    for key in ('primary_window', 'secondary_window'):
+        window = rate.get(key)
+        if window is None:
+            continue
+        window = rate[key] = dict(window) if isinstance(window, dict) else {}
+        for field in ('used_percent', 'reset_after_seconds', 'limit_window_seconds'):
+            if field in window:
+                window[field] = number(window[field])
+    return data
 
 
 def derived_from_backend(data):
@@ -802,6 +895,9 @@ for url in urls:
         with urllib.request.urlopen(req, timeout=20) as resp:
             raw = resp.read().decode('utf-8', 'replace')
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError('not an object')
+            data = with_valid_windows(data)
             carried_error = None
             try:
                 previous = json.loads(Path(usage_path).read_text())
@@ -849,26 +945,27 @@ for url in urls:
             print(json.dumps(payload))
             raise SystemExit(0)
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode('utf-8', 'replace')
-        parsed = parse_error_payload(body)
-        error_code = parsed.get('code') if parsed else None
-        error_message = parsed.get('message') if parsed and parsed.get('message') else str(exc)
+        try:
+            parsed = parse_error_payload(exc.read().decode('utf-8', 'replace')) or {}
+        except Exception:
+            parsed = {}
+        # The server's text can quote the token: read it, never repeat it.
+        said = str(parsed.get('message') or '').lower()
+        code = parsed.get('code')
+        if not (isinstance(code, str) and re.fullmatch('[a-z_]{1,40}', code)):
+            code = None
         if exc.code == 401:
-            lower_message = error_message.lower()
-            if (
-                error_code == 'token_expired'
-                or 'expired' in lower_message
-                or 'sign in again' in lower_message
-                or 'signing in again' in lower_message
-            ):
-                raise SystemExit(auth_relogin_message(error_message, code=error_code or '401'))
-            raise SystemExit(make_error_message(error_message, code=error_code or '401'))
-        if parsed and error_message:
-            last_error = make_error_message(error_message, code=error_code or exc.code)
-        else:
-            last_error = make_error_message(str(exc))
+            if code == 'token_expired' or 'expired' in said or 'sign in again' in said or 'signing in again' in said:
+                raise SystemExit(auth_relogin_message('access token expired', code=code or '401'))
+            raise SystemExit(make_error_message('the server did not accept this login', code=code or '401'))
+        last_error = make_error_message('the server refused the request', code=code or exc.code)
     except Exception as exc:
-        last_error = make_error_message(str(exc))
+        reason = getattr(exc, 'reason', exc)
+        # Only the operating system's own wording, such as "Connection refused".
+        text = reason.strerror if isinstance(reason, OSError) and reason.strerror else None
+        if isinstance(reason, TimeoutError) or 'timed out' in str(reason):
+            text = 'timed out'
+        last_error = make_error_message(text or f'unreadable reply ({type(exc).__name__})')
 
 raise SystemExit(last_error)
 PY
@@ -950,14 +1047,30 @@ def read_cache(path):
         return {}
 
 
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def number(value):
+    try:
+        parsed = float(value)
+        return None if parsed - parsed != 0 else int(parsed) if parsed.is_integer() else parsed  # no inf or nan
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def figures(value):
+    return {k: number(v) if k.endswith(('_percent', '_seconds')) else v for k, v in as_dict(value).items()}
+
+
 meta = read_cache(meta_path)
 usage = read_cache(usage_path)
 if state != 'live':
     cached = 'cached' if usage.get('fetchedAt') or usage.get('derived') else 'unavailable'
     state = cached + (' (failed)' if state == 'failed' else '')
-derived = usage.get('derived') or {}
-session = usage.get('session') or {}
-last_error = usage.get('lastRefreshError') or {}
+derived = figures(usage.get('derived'))
+session = figures(usage.get('session'))
+last_error = as_dict(usage.get('lastRefreshError'))
 is_active = profile_name == active_name
 local_tz = None  # astimezone(None): each instant gets its own local offset (DST)
 
@@ -972,21 +1085,18 @@ def first_value(*values):
 def parse_datetime(value):
     if value in (None, '', [], {}):
         return None
-    if isinstance(value, (int, float)):
-        return dt.datetime.fromtimestamp(float(value), tz=dt.timezone.utc)
     text = str(value).strip()
-    if not text:
-        return None
-    if text.isdigit():
-        return dt.datetime.fromtimestamp(int(text), tz=dt.timezone.utc)
-    normalized = text[:-1] + '+00:00' if text.endswith('Z') else text
     try:
-        parsed = dt.datetime.fromisoformat(normalized)
-    except ValueError:
+        if isinstance(value, (int, float)) or text.isdigit():
+            parsed = dt.datetime.fromtimestamp(float(text), tz=dt.timezone.utc)
+        else:
+            parsed = dt.datetime.fromisoformat(text[:-1] + '+00:00' if text.endswith('Z') else text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        parsed.astimezone(local_tz)  # out of range near year 1 or 9999
+        return parsed
+    except (ValueError, OverflowError, OSError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed
 
 
 def format_datetime(value):
@@ -1071,19 +1181,20 @@ def window_reset(prefix, window_key):
 
 # Earned usage-reset credits: the count rides on the usage payload
 # (rate_limit_reset_credits); refresh also stores each credit's expiry.
-usage_resets = usage.get('rate_limit_reset_credits') or {}
-reset_credits = usage.get('reset_credits') or {}
-resets_count = first_value(reset_credits.get('available_count'), usage_resets.get('available_count'))
+usage_resets = as_dict(usage.get('rate_limit_reset_credits'))
+reset_credits = as_dict(usage.get('reset_credits'))
+resets_count = first_value(number(reset_credits.get('available_count')), number(usage_resets.get('available_count')))
 resets_text = ''
 if resets_count is not None:
     resets_text = str(resets_count)
-    if resets_count and (usage_resets.get('applicable_available_count') or 0) > 0:
+    if resets_count and (number(usage_resets.get('applicable_available_count')) or 0) > 0:
         resets_text += ' usable now'
-    expiries = reset_credits.get('expires_at') or []
+    expiries = reset_credits.get('expires_at')
+    expiries = [e for e in expiries if isinstance(e, str)] if isinstance(expiries, list) else []
     if resets_count and expiries:
         resets_text += f" · next exp {format_date(min(expiries))}"
 
-credits = usage.get('credits') or {}
+credits = as_dict(usage.get('credits'))
 if credits.get('unlimited'):
     credits_text = 'unlimited'
 else:
@@ -1097,28 +1208,28 @@ payload = {
     'usage': state,
     'email': meta.get('email') or '',
     'account': meta.get('accountId') or '',
-    'plan': first_value(usage.get('plan_type'), session.get('plan_type')) or '',
+    'plan': str(first_value(usage.get('plan_type'), session.get('plan_type')) or ''),
     'credits': credits_text,
     'resets': resets_text,
     'five_hour': percent_with_source('five_hour_remaining_percent'),
     'five_hour_label': window_label(first_value(
         derived.get('primary_window_seconds'),
         session.get('primary_window_seconds'),
-        ((usage.get('rate_limit') or {}).get('primary_window') or {}).get('limit_window_seconds'),
+        number(as_dict(as_dict(usage.get('rate_limit')).get('primary_window')).get('limit_window_seconds')),
     )) or '5h',
     'five_hour_reset': window_reset('five_hour', 'primary_window_seconds'),
     'weekly': percent_with_source('weekly_remaining_percent'),
     'weekly_label': window_label(first_value(
         derived.get('secondary_window_seconds'),
         session.get('secondary_window_seconds'),
-        ((usage.get('rate_limit') or {}).get('secondary_window') or {}).get('limit_window_seconds'),
+        number(as_dict(as_dict(usage.get('rate_limit')).get('secondary_window')).get('limit_window_seconds')),
     )) or 'weekly',
     'weekly_reset': window_reset('weekly', 'secondary_window_seconds'),
     'checked': format_datetime(usage.get('fetchedAt')),
     'token_expires': format_datetime(meta.get('tokenExpiresAt')),
     'last_refresh': format_datetime(meta.get('lastRefresh')),
-    'issue': last_error.get('summary') if isinstance(last_error, dict) else '',
-    'issue_failed_at': format_datetime(last_error.get('failedAt')) if isinstance(last_error, dict) else '',
+    'issue': str(last_error.get('summary') or ''),
+    'issue_failed_at': format_datetime(last_error.get('failedAt')),
 }
 print(json.dumps(payload))
 PY
@@ -1796,10 +1907,11 @@ def write_session_stats_cache(entries):
 
 
 def raw_event_to_runtime(raw):
-    ts = parse_dt(raw.get('timestamp'))
-    if ts is None:
-        return None
     try:
+        ts = parse_dt(raw.get('timestamp'))
+        if ts is None:
+            return None
+        local_date = ts.astimezone(local_tz).date().isoformat()  # can be out of range
         input_tokens = int(raw.get('input_tokens') or 0)
         cached_input_tokens = int(raw.get('cached_input_tokens') or 0)
         output_tokens = int(raw.get('output_tokens') or 0)
@@ -1810,7 +1922,7 @@ def raw_event_to_runtime(raw):
         return None
     return {
         'timestamp': ts,
-        'local_date': ts.astimezone(local_tz).date().isoformat(),
+        'local_date': local_date,
         'session_id': str(raw.get('session_id') or ''),
         'model': normalize_model(raw.get('model')),
         'input_tokens': input_tokens,
@@ -1827,42 +1939,46 @@ def parse_events_from_path(path):
     session_id = str(path)
     try:
         lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
-    except Exception:
-        return raw_events
+    except OSError:
+        return None  # not an empty session: try again next time
     for line in lines:
         try:
             obj = json.loads(line)
         except Exception:
             continue
-        payload = obj.get('payload') if isinstance(obj.get('payload'), dict) else {}
-        if obj.get('type') == 'session_meta':
-            session_id = payload.get('id') or session_id
-        elif obj.get('type') == 'turn_context':
-            current_model = normalize_model(payload.get('model')) or current_model
-        elif obj.get('type') == 'event_msg' and payload.get('type') == 'token_count':
-            info = payload.get('info') or {}
-            usage = info.get('last_token_usage') or {}
-            if not usage:
-                continue
-            ts = parse_dt(obj.get('timestamp'))
-            if ts is None:
-                continue
-            input_tokens = int(usage.get('input_tokens') or 0)
-            cached_input_tokens = int(usage.get('cached_input_tokens') or 0)
-            output_tokens = int(usage.get('output_tokens') or 0)
-            reasoning_output_tokens = int(usage.get('reasoning_output_tokens') or 0)
-            total_tokens = usage.get('total_tokens')
-            total_tokens = int(total_tokens) if total_tokens not in (None, '') else input_tokens + output_tokens
-            raw_events.append({
-                'timestamp': ts.strftime('%Y-%m-%dT%H:%M:%SZ'),
-                'session_id': session_id,
-                'model': current_model,
-                'input_tokens': input_tokens,
-                'cached_input_tokens': cached_input_tokens,
-                'output_tokens': output_tokens,
-                'reasoning_output_tokens': reasoning_output_tokens,
-                'total_tokens': total_tokens,
-            })
+        try:
+            payload = obj.get('payload') if isinstance(obj.get('payload'), dict) else {}
+            if obj.get('type') == 'session_meta':
+                session_id = payload.get('id') or session_id
+            elif obj.get('type') == 'turn_context':
+                current_model = normalize_model(payload.get('model')) or current_model
+            elif obj.get('type') == 'event_msg' and payload.get('type') == 'token_count':
+                info = payload.get('info') or {}
+                usage = info.get('last_token_usage') or {}
+                if not usage:
+                    continue
+                ts = parse_dt(obj.get('timestamp'))
+                if ts is None:
+                    continue
+                ts.astimezone(local_tz)  # raises when out of range in local time
+                input_tokens = int(usage.get('input_tokens') or 0)
+                cached_input_tokens = int(usage.get('cached_input_tokens') or 0)
+                output_tokens = int(usage.get('output_tokens') or 0)
+                reasoning_output_tokens = int(usage.get('reasoning_output_tokens') or 0)
+                total_tokens = usage.get('total_tokens')
+                total_tokens = int(total_tokens) if total_tokens not in (None, '') else input_tokens + output_tokens
+                raw_events.append({
+                    'timestamp': ts.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'session_id': session_id,
+                    'model': current_model,
+                    'input_tokens': input_tokens,
+                    'cached_input_tokens': cached_input_tokens,
+                    'output_tokens': output_tokens,
+                    'reasoning_output_tokens': reasoning_output_tokens,
+                    'total_tokens': total_tokens,
+                })
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            continue  # one malformed record; the others still count
     return raw_events
 
 
@@ -1889,6 +2005,8 @@ def iter_events():
             cache_stats['reused_files'] += 1
         else:
             raw_events = parse_events_from_path(path)
+            if raw_events is None:
+                continue
             cache_stats['parsed_files'] += 1
         next_entries[key] = {
             'size': stat.st_size,
@@ -2244,7 +2362,9 @@ home_command() {
     auth=$(profile_auth_path "$name")
     [[ -f "$auth" ]] || die "Unknown profile '$name' or missing auth.json"
     live_auth_matches_profile "$auth" "$(profile_meta_path "$name")" home || die "Cannot verify the login for '$name'; home unchanged"
-    if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")"; }; then
+    # The record that blocks a spent token stays beside the snapshot: a move would lose it.
+    check_home_launch "$name" "$auth" || exit 1
+    if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" maybe; }; then
       die "Profile '$name' is active; switch to another snapshot before moving it"
     fi
     if other=$(login_saved_as_other "$name" "$auth"); then
@@ -2273,7 +2393,8 @@ for name in dict.fromkeys(sys.argv[4:]):
             if not directory.is_dir():
                 sys.exit(f"codex-auth: not a directory: {directory}")
             parent = directory
-    if not src.is_symlink() and os.path.lexists(dst):
+    # The same file at both places is a move that was interrupted: finish it.
+    if not src.is_symlink() and os.path.lexists(dst) and (dst.is_symlink() or not dst.samefile(src)):
         sys.exit(f"codex-auth: refusing to overwrite {dst}")
     # Publishing uses a hard link. Check the nearest existing parent first.
     if not src.is_symlink() and src.stat().st_dev != parent.stat().st_dev:
@@ -2333,10 +2454,13 @@ for src, dst, links in plans:
         # Publish without overwriting or copying; swap the snapshot for a
         # pointer only once its inode is reachable at the new location.
         tmp = src.with_name('auth.json.homing')
+        if tmp.is_symlink():
+            tmp.unlink()  # left by an interrupted move
         tmp.symlink_to(dst)
         try:
             src.chmod(0o600)
-            os.link(src, dst)
+            if not dst.exists():
+                os.link(src, dst)
             try:
                 tmp.replace(src)
             except OSError:
@@ -2422,13 +2546,25 @@ save_profile() {
   require_snapshot "$profile_name"
   require_auth_file
   ensure_dirs
-  local dir auth_copy meta_path
+  local dir staged
   dir=$(profile_dir "$profile_name")
   mkdir -p "$dir"
-  auth_copy="$dir/auth.json"
-  meta_path="$dir/meta.json"
-  cp "$AUTH_FILE" "$auth_copy"
-  write_meta_file "$profile_name" "$auth_copy" "$meta_path"
+  local renewed=0
+  cmp -s "$AUTH_FILE" "$dir/auth.json" || renewed=1
+  # Check one private copy and describe it before it replaces the old snapshot.
+  staged=$(mktemp "$dir/auth.json.tmp.XXXXXX") || die "Could not write to $dir"
+  if ! { cp "$AUTH_FILE" "$staged" && auth_is_usable "$staged" \
+      && write_meta_file "$profile_name" "$staged" "$staged.meta" \
+      && mv -f "$staged" "$dir/auth.json"; }; then
+    rm -f "$staged" "$staged.meta"
+    rmdir "$dir" 2>/dev/null || true
+    die "Could not save $AUTH_FILE as '$profile_name': not a readable login, or the disk refused it; nothing changed"
+  fi
+  mv -f "$staged.meta" "$dir/meta.json"
+  [[ $renewed -eq 0 ]] || clear_rotation_error "$dir/usage.json"
+  # add: the login is safe now, so an interrupt no longer has to roll it back.
+  [[ -z "$ADD_INCOMING" ]] || rm -f "$ADD_INCOMING"
+  ADD_INCOMING=""
   write_current_profile_marker "$profile_name"
   best_effort_refresh_usage "$profile_name"
   note "Saved profile '$profile_name'"
@@ -2653,7 +2789,8 @@ switch_profile() {
     [[ $sync_status -ne 2 ]] || die "Could not save the live auth.json to '$outgoing_name'; not switching (live auth left as it is)"
   fi
 
-  cp "$src" "$AUTH_FILE" || die "Could not write $AUTH_FILE"
+  replace_private "$src" "$AUTH_FILE" login-file \
+    || die "Could not switch: the saved login of '$target' is damaged, or $AUTH_FILE cannot be written; live auth left as it is"
   write_current_profile_marker "$target" || die "Could not write $CURRENT_PROFILE_FILE"
   note "Switched to '$target'"
   render_profile_line "$target" "$target"
@@ -2711,7 +2848,7 @@ PY2
 }
 
 run_login_paste_callback() {
-  local url local_url port tries=0 status=0
+  local url local_url port tries=0 status=0 curl_status
   # BROWSER=true: no browser on this machine; codex still prints the URL.
   BROWSER=true "$CODEX_AUTH_CODEX_BIN" login 9>&- &
   ADD_LOGIN_PID=$!
@@ -2734,9 +2871,12 @@ run_login_paste_callback() {
     fi
     # Same host name as the browser would send; the server listens on IPv4 loopback.
     # --retry-connrefused: a slow machine may not have the server up yet.
-    if curl -fsS --max-time 30 --retry 5 --retry-connrefused --retry-delay 1 --resolve "localhost:$port:127.0.0.1" -o /dev/null "$local_url" 2>/dev/null; then
-      break
-    fi
+    # -L: codex answers the callback with a redirect to its own /success page and
+    # exits only once that page is fetched (SP-4026). A hosted https page is not
+    # fetched: curl exits 1 there, and codex has already finished by then.
+    curl_status=0
+    curl -fsSL --proto-redir =http --max-time 30 --retry 5 --retry-connrefused --retry-delay 1 --resolve "localhost:$port:127.0.0.1" -o /dev/null "$local_url" 2>/dev/null || curl_status=$?
+    (( curl_status > 1 )) || break
     kill -0 "$ADD_LOGIN_PID" 2>/dev/null || break
     note "The login server did not accept the URL (an old or reused link?); sign in again and paste the new URL"
   done
@@ -2817,6 +2957,7 @@ add_profile() {
     fi
     die "codex login did not complete successfully"
   fi
+  auth_is_usable "$AUTH_FILE" login || die "codex login returned an incomplete login; '$profile_name' unchanged"
   # A fresh login invalidates the account's earlier refresh token, so it
   # replaces the profile that already holds this account (SP-2644).
   local other
@@ -2835,20 +2976,40 @@ add_profile() {
     fi
     [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
     if ! home_auth=$(profile_auth_path "$profile_name") || [[ -d "$home_auth" ]] || ! mv -f "$incoming" "$home_auth"; then
-      die "Could not update home for '$profile_name'; new login kept at $incoming"
+      die "Could not update home for '$profile_name'"  # on_exit retries, or says where the login is
     fi
     ADD_INCOMING=""
     ADD_STASH=""
     write_meta_file "$profile_name" "$home_auth" "$meta"
+    clear_rotation_error "$(profile_usage_path "$profile_name")"
     best_effort_refresh_usage "$profile_name"
     note "Updated home for '$profile_name'"
     return 0
   fi
-  rm -f "$ADD_INCOMING"
-  ADD_INCOMING=""
+  # Never let a sign-in with the wrong account replace a saved one. A damaged
+  # snapshot has nothing to lose, so add may repair it.
+  local saved_auth saved_meta
+  saved_auth=$(profile_auth_path "$profile_name")
+  saved_meta=$(profile_meta_path "$profile_name")
+  if auth_is_usable "$saved_auth"; then
+    # Older versions could leave a missing, torn or outdated meta.json.
+    live_auth_matches_profile "$saved_auth" "$saved_meta" snapshot \
+      || write_meta_file "$profile_name" "$saved_auth" "$saved_meta" || true
+    live_auth_matches_profile "$AUTH_FILE" "$saved_meta" snapshot \
+      || die "You signed in with a different account than '$profile_name'; '$profile_name' unchanged. To reuse the name, first run: codex-auth remove $profile_name"
+  fi
   save_profile "$profile_name"
-  # Only discard the stash once the new profile is safely saved.
-  [[ -z "$stash" ]] || rm -f "$stash"
+  # Discard the stash only when its login is saved, or was just renewed.
+  if [[ -n "$stash" ]]; then
+    local kept
+    if [[ -n "$outgoing" ]] || live_auth_matches_profile "$stash" "$saved_meta"; then
+      rm -f "$stash"
+    elif kept=$(mktemp "$AUTH_FILE.untracked.XXXXXX") && mv -f "$stash" "$kept"; then
+      note "Your previous login was not saved as any profile. It is kept at $kept"
+    else
+      note "Your previous login was not saved as any profile. It is kept at $stash"
+    fi
+  fi
   ADD_STASH=""
   render_profile_line "$profile_name" "$profile_name"
 }
@@ -2868,6 +3029,12 @@ reset_command() {
   local active_name error usage_path
   active_name=$(find_matching_profile || true)
   usage_path=$(profile_usage_path "$profile_name")
+  local checked auth_path expected="" scope=auto
+  auth_path=$(profile_auth_path "$profile_name")
+  [[ -f "$auth_path" ]] || die "Profile '$profile_name' is missing auth.json"
+  checked=$(mktemp)
+  TOUCH_BEFORE=$checked  # on_exit removes it
+  cp "$auth_path" "$checked"
   error=$(refresh_usage_for_profile "$profile_name") || die "$error"
   echo "Before:"
   render_profile_line "$profile_name" "$active_name"
@@ -2890,10 +3057,20 @@ if not confirmed:
     soonest = f" (soonest expires {expiries[0]})" if expiries else ''
     raise SystemExit(f"codex-auth: would redeem 1 of {available} reset credit(s) for '{name}'{soonest}. Re-run with --yes to redeem it.")
 PY
-  local before_figures auth_path
+  local before_figures
   before_figures=$(usage_used_percents "$usage_path")
-  auth_path=$(profile_auth_path "$profile_name")
-  auth_python "$profile_name" "$auth_path" "" auto "${CODEX_AUTH_RESET_CREDITS_URL:-$DEFAULT_RESET_CREDITS_URL}" "$APP_VERSION" <<'PY'
+  # Use the login that was checked. If the profile holds another one by now (a
+  # renewal), it must be the same user; homes check that by themselves.
+  if ! is_homed "$profile_name"; then
+    if cmp -s "$checked" "$auth_path"; then
+      auth_path=$checked
+    else
+      expected=$checked
+      scope=default
+    fi
+  fi
+  auth_python "$profile_name" "$auth_path" "$expected" "$scope" "${CODEX_AUTH_RESET_CREDITS_URL:-$DEFAULT_RESET_CREDITS_URL}" "$APP_VERSION" <<'PY'
+import re
 import urllib.error
 import urllib.request
 import uuid
@@ -2938,7 +3115,9 @@ except urllib.error.HTTPError as exc:
     raise SystemExit(f"codex-auth: reset for '{name}' failed: HTTP {exc.code}; run 'codex-auth refresh {name}' to check before trying again")
 except Exception as exc:
     raise SystemExit(f"codex-auth: reset for '{name}' outcome unknown ({exc.__class__.__name__}); run 'codex-auth refresh {name}' to check before trying again")
-code = result.get('code')
+code = result.get('code') if isinstance(result, dict) else None
+if not isinstance(code, str) or not re.fullmatch('[a-z_]{1,40}', code):
+    code = 'unreadable reply'  # never repeat the server's text
 expires = f", credit expiring {credits[0].get('expires_at')}" if credits else ''
 messages = {
     'reset': f"Redeemed 1 reset credit for '{name}': {result.get('windows_reset', 0)} window(s) reset{expires}",
@@ -3039,6 +3218,8 @@ remove_profile() {
   local dir
   dir=$(profile_dir "$profile_name")
   [[ -d "$dir" ]] || die "Unknown profile '$profile_name'"
+  [[ ! -L "$dir" && ( -f "$dir/auth.json" || -f "$dir/meta.json" ) ]] \
+    || die "$dir does not look like a saved profile; not removing it. Check it and delete it yourself"
   rm -rf "$dir"
   clear_current_profile_marker_if_matches "$profile_name"
   note "Removed '$profile_name'"
@@ -3084,7 +3265,8 @@ refresh_usage_command() {
       fi
       [[ "$mode" == list ]] || refresh_progress_finish "$index" "$total" "$name" "$state"
     fi
-    profile_display_payload_json "$name" "$(profile_meta_path "$name")" "$(profile_usage_path "$name")" "$active_name" "$use_utc" "$state" >> "$payload_file"
+    profile_display_payload_json "$name" "$(profile_meta_path "$name")" "$(profile_usage_path "$name")" "$active_name" "$use_utc" "$state" >> "$payload_file" \
+      || note "Could not show '$name': its cached data is damaged. Run: codex-auth refresh $name"
   done
 
   [[ "$mode" == list ]] || refresh_progress_clear
@@ -3330,18 +3512,25 @@ sync_live_auth_to_profile_snapshot() {
     note "live auth.json does not belong to '$profile_name' — skipped snapshot sync"
     return 1
   fi
+  local older=1 renewed=0
+  cmp -s "$captured" "$auth_path" || renewed=1
+  [[ "$scope" == default || ! -f "$auth_path" ]] || { older=0; auth_is_older "$captured" "$auth_path" || older=$?; }
   # Only a verified renewal of the exact stash supersedes it regardless of clock skew.
   if [[ "$scope" == default ]]; then
     if ! cmp -s "$expected" "$auth_path"; then
       rm -f "$captured"
       return 1
     fi
-  elif [[ -f "$auth_path" ]] && auth_is_older "$captured" "$auth_path"; then
+  elif [[ $older -eq 0 ]]; then
     # Kept, not dropped: a clock that moved backwards can make a newer chain
     # look older.
     mv -f "$captured" "$auth_path.live-older"
     note "live auth.json is older than '$profile_name' snapshot — kept the snapshot; the live copy is at $auth_path.live-older"
     return 1
+  elif [[ $older -eq 2 && $renewed -eq 1 ]] && ! replace_private "$auth_path" "$auth_path.replaced"; then
+    # No usable date on one of them: keep both, or change nothing.
+    rm -f "$captured"
+    return 2
   fi
   if ! { chmod 600 "$captured" && mv -f "$captured" "$auth_path"; }; then
     rm -f "$captured"
@@ -3349,31 +3538,58 @@ sync_live_auth_to_profile_snapshot() {
     return 2
   fi
   write_meta_file "$profile_name" "$auth_path" "$meta_path" || return 2
+  [[ $renewed -eq 0 ]] || clear_rotation_error "$(profile_usage_path "$profile_name")"
 }
 
-# True when $1's last_refresh is strictly older than $2's (both present).
+# Forget a failed token refresh once the profile holds a new login.
+clear_rotation_error() {
+  python3 -I -S -X utf8 - "$1" <<'PY' || true
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    usage = json.loads(path.read_text())
+except Exception:
+    raise SystemExit(0)
+error = usage.get('lastRefreshError') if isinstance(usage, dict) else None
+if isinstance(error, dict) and error.get('source') == 'refresh-tokens':
+    del usage['lastRefreshError']
+    path.write_text(json.dumps(usage, indent=2, sort_keys=True), encoding='utf-8')
+PY
+}
+
+# Exit 0 when $1's last_refresh is strictly older than $2's, 1 when it is not
+# (or both hold the same refresh token), 2 when that cannot be told.
 auth_is_older() {
-  python3 -I -S -X utf8 - "$1" "$2" <<'PY'
+  python3 -I -S -X utf8 - "$1" "$2" 2>/dev/null <<'PY' || return $?
 import datetime as dt
 import json
 import re
 import sys
 
 
-def stamp(path):
+def read(path):
     try:
-        raw = json.load(open(path)).get('last_refresh')
+        with open(path, encoding='utf-8') as handle:
+            auth = json.load(handle)
+        token = (auth.get('tokens') or {}).get('refresh_token')
+        # Codex writes nanoseconds, which datetime cannot hold.
+        m = re.fullmatch(r'(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.(\d+))?([Zz]|[+-]\d\d:?\d\d)?', str(auth.get('last_refresh')).strip())
+        if not m:
+            return token, None
+        zone = (m.group(4) or 'Z').upper().replace('Z', '+0000').replace(':', '')
+        instant = dt.datetime.strptime(f'{m.group(1)}T{m.group(2)}{zone}', '%Y-%m-%dT%H:%M:%S%z')
+        return token, (instant, (m.group(3) or '').ljust(18, '0'))
     except Exception:
-        return None
-    m = re.match(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?', str(raw or ''))
-    if not m:
-        return None
-    base = dt.datetime.strptime(m.group(1), '%Y-%m-%dT%H:%M:%S')
-    return base + dt.timedelta(microseconds=int((m.group(2) or '0')[:6].ljust(6, '0')))
+        return None, None
 
 
-a, b = stamp(sys.argv[1]), stamp(sys.argv[2])
-raise SystemExit(0 if a and b and a < b else 1)
+(token_a, a), (token_b, b) = read(sys.argv[1]), read(sys.argv[2])
+if token_a and token_a == token_b:
+    sys.exit(1)
+sys.exit(2 if a is None or b is None else 0 if a < b else 1)
 PY
 }
 
@@ -3432,8 +3648,13 @@ find_live_profile() {
 # Perform the same OAuth refresh grant the Codex CLI performs when its access
 # token expires, against the auth file at $1, updating it in place (atomic
 # rename) on success. Prints a one-line JSON status to stdout:
-#   {"status":"rotated","changed":[...]} | {"status":"fresh","valid_seconds":N}
+#   {"status":"rotated","changed":[...]} | {"status":"fresh","valid_seconds":N} | {"status":"busy"}
 # Exits non-zero with a message on stderr when the refresh fails.
+#
+# A refresh token works once. Before it is sent, an owner-only record named after
+# its hash is created beside the saved login, and it blocks every later attempt.
+# It is removed only when the server cannot have used the token, and it keeps
+# the reply until that is installed.
 refresh_tokens_python() {
   local auth_path=$1
   local mode=${2:-auto}
@@ -3447,8 +3668,11 @@ refresh_tokens_python() {
     "${CODEX_AUTH_TOKEN_URL:-$DEFAULT_TOKEN_URL}" \
     "${CODEX_AUTH_OAUTH_CLIENT_ID:-$DEFAULT_OAUTH_CLIENT_ID}" \
     "$DEFAULT_REFRESH_TOKENS_MIN_VALID_SECONDS" "$snapshot_path" <<'PY'
+import http.client
 import os
-import socket
+import signal
+import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -3478,7 +3702,8 @@ def parse_now(value):
 
 
 original_refresh_token = tokens['refresh_token']
-recovery = home_recovery_path(path) if scope == 'home' else None
+store = Path(snapshot_path) if snapshot_path else path
+recovery = home_recovery_path(store)
 
 now = parse_now(os.environ.get('CODEX_AUTH_NOW')) or dt.datetime.now(dt.timezone.utc)
 now_epoch = int(now.timestamp())
@@ -3490,6 +3715,43 @@ if mode != 'force' and access_exp is not None:
         print(json.dumps({'status': 'fresh', 'valid_seconds': valid_seconds}))
         raise SystemExit(0)
 
+
+def codex_is_running(home):
+    """True when a Codex process uses this home (or may, where that is hidden)."""
+    home = os.path.realpath(home)
+    if not os.path.isdir('/proc/self'):
+        return subprocess.run(['pgrep', '-x', 'codex'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            status = dict(l.split(':', 1) for l in (proc / 'status').read_text().splitlines() if ':' in l)
+            if status['Name'].strip() != 'codex' or int(status['Uid'].split()[0]) != os.getuid():
+                continue
+        except (OSError, KeyError, ValueError):
+            continue  # it ended meanwhile
+        try:
+            env = dict(item.partition(b'=')[::2] for item in (proc / 'environ').read_bytes().split(b'\0'))
+        except PermissionError:
+            return True  # a hardened Codex hides its home
+        except OSError:
+            continue
+        used = env.get(b'CODEX_HOME') or os.path.join(env.get(b'HOME', b''), b'.codex')
+        if os.path.realpath(os.fsdecode(used)) == home:
+            return True
+    return False
+
+
+# Codex rereads auth.json before it refreshes, and refreshes by itself only in
+# the last 5 minutes of the access token. Leave those to a running Codex: both
+# could send the same token.
+if mode != 'force' and (snapshot_path or scope == 'home') and access_exp is not None:
+    try:
+        busy = access_exp - now_epoch < 600 and codex_is_running(path.parent)
+    except OSError:
+        busy = False
+    if busy:
+        print(json.dumps({'status': 'busy'}))
+        raise SystemExit(0)
+
 original_account_id = tokens.get('account_id')
 body = json.dumps({
     'client_id': client_id,
@@ -3499,45 +3761,90 @@ body = json.dumps({
 }).encode()
 req = urllib.request.Request(token_url, data=body, headers={'Content-Type': 'application/json'})
 label = f" for '{profile_name}'" if profile_name else ''
-if recovery:
-    # Reserve before sending: even an interrupted response or failed write blocks retry.
+kept = f"{store.name} unchanged"
+fd = None
+
+
+def stopped(signum, _frame):
+    if fd is not None:
+        release()  # nothing was sent yet
+    sys.exit(128 + signum)
+
+
+# Not where the caller ignores them, such as SIGHUP under nohup.
+signals = [s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN]
+for s in signals:
+    signal.signal(s, stopped)
+try:
+    fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+except OSError:
+    sys.exit(f"Cannot reserve private recovery file{label}; nothing rotated")
+
+
+def release():
     try:
-        fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        recovery.unlink()
     except OSError:
-        sys.exit(f"Cannot reserve private recovery file{label}; nothing rotated")
+        sys.exit(f"Cannot release recovery reservation{label}; {kept}")
+
+
+# What the token endpoint says about a refresh token that will never work again.
+DEAD = {
+    'refresh_token_expired': 'the refresh token expired',
+    'refresh_token_reused': 'the refresh token was already used',
+    'refresh_token_invalidated': 'the refresh token was revoked',
+    'invalid_grant': 'the refresh token is no longer valid',
+}
+# Until the request itself is written, the token cannot have reached the server:
+# offline, no route, a TLS or proxy failure.
+sent = connecting = False
+plain_send = http.client.HTTPConnection.send
+
+
+def tracked_send(self, payload):
+    global sent, connecting
+    if self.sock is None:
+        connecting = True  # a proxy handshake sends too, but not the token
+        try:
+            self.connect()
+        finally:
+            connecting = False
+    if not connecting and not sent:
+        # From here on, stopping would lose the reply and with it the login.
+        for s in signals:
+            signal.signal(s, signal.SIG_IGN)
+        sent = True
+    plain_send(self, payload)
+
+
+http.client.HTTPConnection.send = tracked_send
 try:
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read())
 except urllib.error.HTTPError as exc:
-    if recovery:
-        sys.exit(f"Token refresh{label} failed ({exc.code}); home unchanged")
-    detail = exc.read().decode('utf-8', 'replace')
     try:
-        parsed = json.loads(detail)
-        detail = parsed.get('error_description') or parsed.get('error') or detail
+        error = json.loads(exc.read()).get('error')
+        code = error.get('code') if isinstance(error, dict) else error
     except Exception:
-        pass
-    detail = ' '.join(str(detail).split())[:200]
-    raise SystemExit(f"Token refresh{label} failed ({exc.code}): {detail}")
-except Exception as exc:
-    if recovery:
-        # A redirect can fail to connect after the first server received the POST.
-        if (isinstance(exc, urllib.error.URLError) and not hasattr(req, 'redirect_dict')
-                and isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror))):
-            try:
-                os.close(fd)
-                recovery.unlink()
-            except OSError:
-                sys.exit(f"Cannot release recovery reservation{label}; nothing sent")
-            sys.exit(f"Token refresh{label} could not connect; nothing sent")
-        sys.exit(f"Token refresh{label} interrupted or unreadable; home unchanged")
-    raise SystemExit(f"Token refresh{label} failed: {exc}")
+        code = None
+    reason = DEAD.get(code) if isinstance(code, str) else None
+    # Refused before use, such as 403 or 429: the token is still good. After a
+    # redirect or a server error, nobody knows.
+    if reason is None and 400 <= exc.code < 500 and exc.code != 401 and not hasattr(req, 'redirect_dict'):
+        release()
+        sys.exit(f"Token refresh{label} was refused ({exc.code}); {kept}, it can be tried again")
+    sys.exit(f"Token refresh{label} failed ({exc.code}){': ' + reason if reason else ''}; {kept}")
+except Exception:
+    # A redirect can fail to connect after the first server received the POST.
+    if not sent:
+        release()
+        sys.exit(f"Token refresh{label} could not connect; nothing sent")
+    sys.exit(f"Token refresh{label} interrupted or unreadable; {kept}")
 
 complete = isinstance(data, dict) and all(
     isinstance(data.get(k), str) and data[k].strip() for k in ('access_token', 'refresh_token')
-)
-if recovery and complete and data['refresh_token'] == original_refresh_token:
-    complete = False
+) and data['refresh_token'] != original_refresh_token
 
 changed = []
 if complete:
@@ -3548,81 +3855,111 @@ if complete:
             changed.append(key)
     obj['last_refresh'] = now.strftime('%Y-%m-%dT%H:%M:%S.%f000Z')
 
-if recovery:
-    try:
-        with os.fdopen(fd, 'w') as fh:
-            # Never pair a partial replacement with the previous bearer.
-            json.dump(obj if complete else {'tokens': data}, fh, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except OSError:
-        sys.exit(f"Cannot save recovery data{label}; home unchanged")
+try:
+    with os.fdopen(fd, 'w') as fh:
+        # Never pair a partial replacement with the previous bearer.
+        json.dump(obj if complete else {'tokens': data}, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+except OSError:
+    sys.exit(f"Cannot save recovery data{label}; {kept}")
 
 if not complete:
-    if recovery:
-        sys.exit(f"Token refresh{label} returned an incomplete replacement; response saved privately, home unchanged")
-    raise SystemExit(f"Token refresh{label} returned no replacement tokens — {auth_path} left untouched")
+    sys.exit(f"Token refresh{label} returned an incomplete replacement; response saved privately, {kept}")
 
-if recovery:
-    try:
-        _, _, candidate = checked_claims(tokens)
-        matching_keys(user, candidate)  # Older metadata may lack the current subject.
-    except SystemExit as exc:
-        sys.exit(f"{exc} — home unchanged; rotated tokens saved privately")
+
+def workspace(claims):
+    auth = claims.get('https://api.openai.com/auth')
+    return auth.get('chatgpt_account_id') if isinstance(auth, dict) else None
+
+
+try:
+    new_id, new_access, candidate = checked_claims(tokens)
+    matching_keys(user, candidate)  # Older metadata may lack the current subject.
+    # A reply that no longer names the user cannot be checked.
+    if (user and not candidate) or (user_claims(access_claims) and not user_claims(new_access)):
+        sys.exit(mismatch)
+    for before, after in ((id_claims, new_id), (access_claims, new_access)):
+        if workspace(before) and workspace(after) and workspace(before) != workspace(after):
+            sys.exit(mismatch)
+except SystemExit:
+    sys.exit(f"{mismatch}: the server's reply is for another login; {kept}, rotated tokens saved privately")
+
+if store == path:
     try:
         if path.read_bytes() != original:
             sys.exit(f"Auth file changed during refresh{label}; rotated tokens saved privately")
         os.replace(recovery, path)
     except OSError:
-        sys.exit(f"Cannot update home{label}; rotated tokens saved privately")
+        sys.exit(f"Cannot update the login{label}; rotated tokens saved privately")
     print(json.dumps({'status': 'rotated', 'changed': changed}))
     sys.exit(0)
 
-
-def write_private(target_path, data):
-    tmp = target_path.with_name(target_path.name + '.tmp')
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as fh:
-        fh.write(json.dumps(data, indent=2))
-    os.replace(tmp, target_path)
-
-
-# The one copy of the new refresh token goes to the snapshot before live auth
-# (SP-2629): the old token is already spent, so losing this write loses the
-# account.
-if snapshot_path:
-    try:
-        write_private(Path(snapshot_path), obj)
-    except OSError as exc:
-        # Still publish live below: that copy must not be lost too.
-        print(f"warning: could not write {snapshot_path} ({exc}); the new tokens are only in live auth", file=sys.stderr)
-
-# If a concurrent Codex session rewrote the file between our read and this
-# write (different refresh token or account), don't clobber it — park the
-# rotated chain in a sidecar so the new tokens are never lost.
-target = path
+# Live auth: the snapshot gets the new chain first (SP-2629), then live.
 try:
-    current_tokens = (json.loads(path.read_text()) or {}).get('tokens') or {}
-    if (
-        current_tokens.get('refresh_token') != original_refresh_token
-        or current_tokens.get('account_id') != original_account_id
-    ):
-        target = path.with_name(path.name + '.rotated')
-except FileNotFoundError:
-    pass
-except Exception:
-    pass
+    os.replace(recovery, store)
+    saved_at = None
+except OSError:
+    saved_at = recovery
 
-tmp_path = target.with_name(target.name + '.tmp')
-fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, 'w') as fh:
-    fh.write(json.dumps(obj, indent=2))
-os.replace(tmp_path, target)
-if target != path:
-    raise SystemExit(
-        f"Auth file changed during refresh{label} (concurrent session?) — rotated tokens saved to {target}; resolve manually"
-    )
-print(json.dumps({'status': 'rotated', 'changed': changed}))
+# Publish live only over the login that was refreshed. If it changed, cannot be
+# read or is gone (a logout), it is no longer ours to write.
+try:
+    current = json.loads(path.read_text()).get('tokens') or {}
+    ours = current.get('refresh_token') == original_refresh_token and current.get('account_id') == original_account_id
+except Exception:
+    ours = False
+live = 'changed'
+if ours:
+    try:
+        staged_fd, staged = tempfile.mkstemp(prefix=path.name + '.tmp.', dir=path.parent)
+        try:
+            with os.fdopen(staged_fd, 'w') as fh:
+                json.dump(obj, fh, indent=2)
+            os.replace(staged, path)
+        except OSError:
+            os.unlink(staged)
+            raise
+        live = 'updated'
+    except OSError:
+        live = 'failed'
+if saved_at:
+    where = f"{path} and {saved_at}" if live == 'updated' else saved_at
+    sys.exit(f"Tokens{label} were refreshed but could not be saved to the profile; they are in {where}")
+if live == 'failed':
+    sys.exit(f"Tokens{label} were refreshed and saved, but {path} could not be updated. Run: codex-auth switch {profile_name}")
+print(json.dumps({'status': 'rotated', 'changed': changed, 'live': live}))
+PY
+}
+
+# Another profile that holds the same refresh token as $1 (made by an older
+# version or restored from a backup).
+profile_with_same_token() {
+  local name
+  local -a files=()
+  while IFS= read -r name; do
+    [[ "$name" == "$1" ]] || files+=("$name" "$(profile_auth_path "$name")")
+  done < <(list_profile_names)
+  (( ${#files[@]} )) || return 1
+  python3 -I -S -X utf8 - "$(profile_auth_path "$1")" "${files[@]}" <<'PY'
+import json
+import sys
+
+
+def token(path):
+    try:
+        with open(path, encoding='utf-8') as handle:
+            return json.load(handle)['tokens']['refresh_token'] or None
+    except Exception:
+        return None
+
+
+mine = token(sys.argv[1])
+for name, path in zip(sys.argv[2::2], sys.argv[3::2]):
+    if mine and token(path) == mine:
+        print(name)
+        sys.exit(0)
+sys.exit(1)
 PY
 }
 
@@ -3635,7 +3972,11 @@ refresh_tokens_for_profile() {
   auth_path=$(profile_auth_path "$profile_name")
   meta_path=$(profile_meta_path "$profile_name")
   usage_path=$(profile_usage_path "$profile_name")
-  [[ -f "$auth_path" ]] || die "Profile '$profile_name' is missing auth.json"
+  # One damaged profile must not stop the others in a batch.
+  if [[ ! -f "$auth_path" ]]; then
+    note "Profile '$profile_name' is missing auth.json. Log in again: codex-auth add $profile_name"
+    return 1
+  fi
 
   # When the live auth.json belongs to this account it holds the newest token
   # chain (Codex may have rotated it since the snapshot was written). Refresh
@@ -3643,17 +3984,24 @@ refresh_tokens_for_profile() {
   # superseded refresh token — replaying an old token gets the whole grant
   # revoked server-side.
   error_file=$(mktemp)
-  if ! is_homed "$profile_name" && [[ -f "$AUTH_FILE" ]]; then
-    # The rotated chain lands in the snapshot first, then live. If another
-    # account was put live meanwhile (a manual codex login), the sync below
-    # refuses to save it as this profile (SP-2629).
-    result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" "$auth_path" "$meta_path" 2>"$error_file") || status=$?
-    if [[ $status -eq 0 ]] && ! sync_live_auth_to_profile_snapshot "$profile_name" snapshot 2>/dev/null; then
-      note "Live auth.json is no longer '$profile_name'; its snapshot keeps the rotated tokens"
-      write_meta_file "$profile_name" "$auth_path" "$meta_path"
-    fi
-  else
+  local other
+  if other=$(profile_with_same_token "$profile_name"); then
+    status=1
+    printf '%s\n' "'$profile_name' and '$other' hold the same login, so refreshing both would spend one token twice. Keep one: codex-auth remove <name>" > "$error_file"
+  elif is_homed "$profile_name" || [[ ! -f "$AUTH_FILE" ]] || auth_is_older "$AUTH_FILE" "$auth_path"; then
+    # An older live chain is spent already: never send it.
     status=3
+  else
+    # The rotated chain lands in the snapshot first, then live (SP-2629).
+    result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" "$auth_path" "$meta_path" 2>"$error_file") || status=$?
+    if [[ $status -eq 0 && "$result" == *'"rotated"'* ]]; then
+      [[ "$result" != *'"changed"}' ]] || note "Live auth.json is no longer '$profile_name'; its snapshot keeps the rotated tokens"
+      write_meta_file "$profile_name" "$auth_path" "$meta_path" 2>"$error_file" || status=1
+    elif [[ $status -eq 0 ]]; then
+      local synced=0
+      sync_live_auth_to_profile_snapshot "$profile_name" snapshot 2>"$error_file" || synced=$?
+      [[ $synced -ne 2 ]] || status=1
+    fi
   fi
   # Only an absent or demonstrably different live login permits snapshot rotation.
   if [[ $status -eq 3 ]]; then
@@ -3676,22 +4024,8 @@ refresh_tokens_for_profile() {
     return 1
   fi
   rm -f "$error_file"
-  # A successful rotation clears any earlier rotation failure for this profile.
-  python3 -I -S -X utf8 - "$usage_path" <<'PY' || true
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-try:
-    usage = json.loads(path.read_text())
-except Exception:
-    raise SystemExit(0)
-error = usage.get('lastRefreshError') if isinstance(usage, dict) else None
-if isinstance(error, dict) and error.get('source') == 'refresh-tokens':
-    del usage['lastRefreshError']
-    path.write_text(json.dumps(usage, indent=2, sort_keys=True), encoding='utf-8')
-PY
+  # Only a new chain settles an earlier failure; a skipped refresh does not.
+  [[ "$result" != *'"rotated"'* ]] || clear_rotation_error "$usage_path"
 
   python3 -I -S -X utf8 - "$profile_name" "$result" <<'PY' >&2
 import json
@@ -3702,6 +4036,8 @@ info = json.loads(raw) if raw else {}
 if info.get('status') == 'fresh':
     hours = int(info.get('valid_seconds') or 0) // 3600
     print(f"'{profile_name}' tokens still fresh (access token valid ~{hours}h) — skipped")
+elif info.get('status') == 'busy':
+    print(f"'{profile_name}' is in use by a running Codex, which refreshes it by itself — skipped (--force refreshes anyway)")
 else:
     changed = ', '.join(info.get('changed') or []) or 'nothing'
     print(f"Rotated tokens for '{profile_name}' ({changed} changed)")
@@ -3725,9 +4061,6 @@ refresh_tokens_command() {
     targets+=("$target")
   fi
   (( ${#targets[@]} > 0 )) || die "No saved profiles to refresh"
-  for name in "${targets[@]}"; do
-    [[ -f "$(profile_auth_path "$name")" ]] || die "Profile '$name' is missing auth.json"
-  done
 
   acquire_auth_lock
   local failure_count=0
@@ -3787,17 +4120,21 @@ touch_one_profile() {
   local profile_name=$1
   validate_profile_name "$profile_name"
   [[ -d "$(profile_dir "$profile_name")" ]] || die "Unknown profile '$profile_name'"
-  local tmp_dir codex_output before_auth status=0 auth exec_home="$CODEX_HOME"
+  local tmp_dir codex_output status=0 auth exec_home="$CODEX_HOME"
   auth=$(profile_auth_path "$profile_name") || return 1
+  if [[ ! -f "$auth" ]]; then
+    note "Profile '$profile_name' is missing auth.json. Log in again: codex-auth add $profile_name"
+    return 1
+  fi
   note "Touching $profile_name"
   # The sync after codex needs an identity to check against.
   is_homed "$profile_name" || [[ -f "$(profile_meta_path "$profile_name")" ]] \
     || write_meta_file "$profile_name" "$auth" "$(profile_meta_path "$profile_name")" || return 1
-  before_auth=$(mktemp) || return 1
-  cp "$auth" "$before_auth" || return 1
+  TOUCH_BEFORE=$(mktemp) || return 1
+  cp "$auth" "$TOUCH_BEFORE" || return 1
   if is_homed "$profile_name"; then
-    if ! check_home_launch "$profile_name" "$auth" "$before_auth" || ! cmp -s "$before_auth" "$auth"; then
-      rm -f "$before_auth"
+    if ! check_home_launch "$profile_name" "$auth" "$TOUCH_BEFORE" || ! cmp -s "$TOUCH_BEFORE" "$auth"; then
+      rm -f "$TOUCH_BEFORE"
       note "Not running codex for '$profile_name'"
       return 1
     fi
@@ -3807,8 +4144,17 @@ touch_one_profile() {
     (switch_profile "$profile_name" >/dev/null 2>&1) || true
     if ! cmp -s "$AUTH_FILE" "$auth" \
       || [[ "$(cat "$CURRENT_PROFILE_FILE" 2>/dev/null)" != "$profile_name" ]]; then
-      rm -f "$before_auth"
+      rm -f "$TOUCH_BEFORE"
       note "Could not switch to '$profile_name'; not running codex"
+      return 1
+    fi
+    # After the switch, which can bring in a newer live login: Codex would send
+    # its token, and that may be spent already.
+    if ! auth_python "$profile_name" "$AUTH_FILE" "" auto "$auth" <<'PY'
+home_recovery_path(Path(sys.argv[5]))
+PY
+    then
+      rm -f "$TOUCH_BEFORE"
       return 1
     fi
   fi
@@ -3835,7 +4181,7 @@ touch_one_profile() {
       sync_live_auth_to_profile_snapshot "$profile_name" || status=1
     fi
     if [[ $status -eq 0 ]]; then
-      report_touch_token_change "$profile_name" "$before_auth" "$auth" >&2
+      report_touch_token_change "$profile_name" "$TOUCH_BEFORE" "$auth" >&2
     else
       note "Could not verify or save auth for '$profile_name'"
     fi
@@ -3843,7 +4189,7 @@ touch_one_profile() {
     status=$codex_status
     cat "$codex_output" >&2
   fi
-  rm -f "$codex_output" "$before_auth"
+  rm -f "$codex_output" "$TOUCH_BEFORE"
   rm -rf "$tmp_dir"
   return "$status"
 }
@@ -3865,9 +4211,6 @@ touch_command() {
     targets+=("$target")
   fi
   (( ${#targets[@]} > 0 )) || die "No saved profiles to touch"
-  for name in "${targets[@]}"; do
-    [[ -f "$(profile_auth_path "$name")" ]] || die "Profile '$name' is missing auth.json"
-  done
   require_cmd "$CODEX_AUTH_CODEX_BIN"
 
   acquire_auth_lock
@@ -3919,7 +4262,11 @@ touch_restore() {
   # off: every step is checked by hand, and success means the live auth and
   # marker really are back (SP-2631 F4).
   local rc=0
-  if [[ -n "$TOUCH_ORIGINAL_NAME" && -d "$(profile_dir "$TOUCH_ORIGINAL_NAME")" ]]; then
+  if [[ -f "$AUTH_FILE" ]] && ! cmp -s "$AUTH_FILE" "$TOUCH_AUTH_BACKUP" && ! find_live_profile >/dev/null; then
+    # Someone signed in meanwhile: this may be the only copy of that login.
+    rc=1
+    note "$AUTH_FILE now holds a login that no profile has; left it live. Save it with: codex-auth save <name>"
+  elif [[ -n "$TOUCH_ORIGINAL_NAME" && -d "$(profile_dir "$TOUCH_ORIGINAL_NAME")" ]]; then
     # switch saves the live (touched) chain back to its own profile first.
     (switch_profile "$TOUCH_ORIGINAL_NAME" >/dev/null 2>&1) || true
     if cmp -s "$AUTH_FILE" "$(profile_auth_path "$TOUCH_ORIGINAL_NAME")" \
@@ -3941,7 +4288,7 @@ touch_restore() {
       rc=1
       note "Could not save the live auth.json to '$live_name'; left it live"
     elif [[ $TOUCH_HAD_AUTH -eq 1 ]]; then
-      mkdir -p "$CODEX_HOME" && cp "$TOUCH_AUTH_BACKUP" "$AUTH_FILE" || rc=1
+      mkdir -p "$CODEX_HOME" && replace_private "$TOUCH_AUTH_BACKUP" "$AUTH_FILE" || rc=1
     else
       rm -f "$AUTH_FILE" || rc=1
     fi
@@ -4027,7 +4374,8 @@ USAGE
 
 cron_read_current() {
   if [[ -n "${CODEX_AUTH_CRONTAB_FILE:-}" ]]; then
-    [[ -f "$CODEX_AUTH_CRONTAB_FILE" ]] && cat "$CODEX_AUTH_CRONTAB_FILE"
+    [[ -e "$CODEX_AUTH_CRONTAB_FILE" ]] || return 0
+    cat "$CODEX_AUTH_CRONTAB_FILE" || die "Could not read $CODEX_AUTH_CRONTAB_FILE; nothing was changed"
     return 0
   fi
 
@@ -4035,18 +4383,16 @@ cron_read_current() {
   local out_file err_file status=0
   out_file=$(mktemp)
   err_file=$(mktemp)
-  if crontab -l >"$out_file" 2>"$err_file"; then
-    cat "$out_file"
-  else
-    status=$?
-    if grep -qi 'no crontab' "$err_file" || { [[ ! -s "$out_file" ]] && [[ ! -s "$err_file" ]]; }; then
-      :
-    else
-      cat "$err_file" >&2
-      rm -f "$out_file" "$err_file"
-      return "$status"
-    fi
+  LC_ALL=C crontab -l >"$out_file" 2>"$err_file" || status=$?
+  # Exit 1 with "no crontab for <user>" is how cron says the table does not
+  # exist. Any other failure, even a silent one, must not pass for an empty
+  # table: the next install would wipe the user's jobs.
+  if [[ $status -ne 0 ]] && ! { [[ $status -eq 1 && ! -s "$out_file" ]] && grep -Eq '^(crontab: )?no crontab for ' "$err_file"; }; then
+    cat "$err_file" >&2
+    rm -f "$out_file" "$err_file"
+    die "Could not read the current crontab (crontab -l exited $status); nothing was changed"
   fi
+  cat "$out_file"
   rm -f "$out_file" "$err_file"
 }
 
@@ -4060,72 +4406,86 @@ cron_install_file() {
   crontab "$source_file"
 }
 
+# Run "$@" holding one kernel flock per crontab, whatever CODEX_HOME is: the
+# override file itself, or a file in the home directory from the user database
+# (HOME can differ between two sessions that edit the same crontab, and another
+# local user could block a fixed name in /tmp).
 cron_with_lock() {
   ensure_dirs
-  local lock_dir="$ACCOUNTS_DIR/cron.lock"
-  if ! mkdir "$lock_dir" 2>/dev/null; then
-    die "Another codex-auth cron operation is already running (lock: $lock_dir)"
+  local path="${CODEX_AUTH_CRONTAB_FILE:-}"
+  if [[ -z "$path" ]]; then
+    path=$(python3 -I -S -X utf8 - <<<'import os, pwd; print(pwd.getpwuid(os.geteuid()).pw_dir)' 2>/dev/null) || die "Could not find your home directory in the user database"
+    path="$path/.codex-auth-cron.lock"
   fi
-  local status=0
-  set +e
-  ( set -e; "$@" )
-  status=$?
-  set -e
-  rm -rf "$lock_dir"
-  return "$status"
+  (
+    { exec 8>>"$path"; } 2>/dev/null || die "Could not open $path for writing"
+    flock_fd 8 || die "Another codex-auth cron edit is running; try again when it finishes (lock: $path)"
+    "$@"
+  )
 }
 
-cron_jobs_json_from_file() {
-  local crontab_file=$1
-  python3 -I -S -X utf8 - "$crontab_file" <<'PY'
+# The one parser for managed blocks, used by list and delete.
+#   cron_blocks_python list <crontab>                      jobs as JSON lines
+#   cron_blocks_python delete <crontab> <out> <deleted> <all:0|1> [id...]
+# A block that runs into another marker or the end of the file, or holds more
+# than one job line, is damaged: it is reported, never listed or deleted.
+cron_blocks_python() {
+  python3 -I -S -X utf8 - "$@" <<'PY'
 import json
 import re
 import sys
-from pathlib import Path
 
-path = Path(sys.argv[1])
-lines = path.read_text(encoding='utf-8').splitlines() if path.exists() else []
-jobs = []
-current = None
+mode, crontab_path = sys.argv[1:3]
+# Split on \n only and keep undecodable bytes, so other lines survive as is.
+with open(crontab_path, encoding='utf-8', errors='surrogateescape', newline='') as handle:
+    lines = handle.read().split('\n')
 
-for line in lines:
-    begin = re.match(r'^# BEGIN codex-auth touch ([A-Za-z0-9._-]+)\s*$', line)
-    if begin:
-        current = {
-            'id': begin.group(1),
-            'schedule': '',
-            'target': '',
-            'log': '',
-            'cron': '',
-            'command': '',
-        }
+marker = re.compile(r'# (BEGIN|END) codex-auth touch ([A-Za-z0-9._-]+)\s*')
+jobs = []  # (first line, line after the last, job)
+index = 0
+while index < len(lines):
+    begin = marker.fullmatch(lines[index])
+    if not begin or begin.group(1) != 'BEGIN':
+        index += 1
         continue
+    job = dict.fromkeys(('id', 'schedule', 'target', 'log', 'cron', 'command'), '')
+    job['id'] = begin.group(2)
+    active = 0
+    end = index + 1
+    while end < len(lines) and not marker.fullmatch(lines[end]):
+        text = lines[end].strip()
+        field = re.match(r'# (schedule|target|log):(.*)', text)
+        if field:
+            job[field.group(1)] = field.group(2).strip()
+        elif text and not text.startswith('#'):
+            active += 1
+            parts = text.split(None, 5)
+            if len(parts) == 6:
+                job['cron'] = ' '.join(parts[:5])
+                job['command'] = parts[5]
+        end += 1
+    closing = marker.fullmatch(lines[end]) if end < len(lines) else None
+    if closing and closing.groups() == ('END', job['id']) and active <= 1:
+        jobs.append((index, end + 1, job))
+        index = end + 1
+    else:
+        print(f"codex-auth: left damaged cron block '{job['id']}' alone; fix it with crontab -e", file=sys.stderr)
+        index = end
 
-    if current is None:
-        continue
+if mode == 'list':
+    for _, _, job in jobs:
+        print(json.dumps(job, separators=(',', ':')))
+    raise SystemExit(0)
 
-    end = re.match(r'^# END codex-auth touch ([A-Za-z0-9._-]+)\s*$', line)
-    if end:
-        if end.group(1) == current['id']:
-            jobs.append(current)
-        current = None
-        continue
-
-    stripped = line.strip()
-    if stripped.startswith('# schedule:'):
-        current['schedule'] = stripped.split(':', 1)[1].strip()
-    elif stripped.startswith('# target:'):
-        current['target'] = stripped.split(':', 1)[1].strip()
-    elif stripped.startswith('# log:'):
-        current['log'] = stripped.split(':', 1)[1].strip()
-    elif stripped and not stripped.startswith('#'):
-        parts = stripped.split(None, 5)
-        if len(parts) >= 6:
-            current['cron'] = ' '.join(parts[:5])
-            current['command'] = parts[5]
-
-for job in jobs:
-    print(json.dumps(job, separators=(',', ':')))
+out_path, deleted_path, delete_all = sys.argv[3:6]
+ids = set(sys.argv[6:])
+deleted = [item for item in jobs if delete_all == '1' or item[2]['id'] in ids]
+for start, stop, _ in reversed(deleted):
+    del lines[start:stop]
+with open(out_path, 'w', encoding='utf-8', errors='surrogateescape', newline='') as handle:
+    handle.write('\n'.join(lines))
+with open(deleted_path, 'w', encoding='utf-8') as handle:
+    handle.writelines(job['id'] + '\n' for _, _, job in deleted)
 PY
 }
 
@@ -4206,7 +4566,7 @@ cron_list_command() {
   crontab_file=$(mktemp)
   jobs_file=$(mktemp)
   cron_read_current > "$crontab_file"
-  cron_jobs_json_from_file "$crontab_file" > "$jobs_file"
+  cron_blocks_python list "$crontab_file" > "$jobs_file"
   render_cron_jobs_table "$jobs_file"
   rm -f "$crontab_file" "$jobs_file"
 }
@@ -4215,7 +4575,7 @@ cron_job_tsv_from_file() {
   local crontab_file=$1
   local jobs_file
   jobs_file=$(mktemp)
-  cron_jobs_json_from_file "$crontab_file" > "$jobs_file"
+  cron_blocks_python list "$crontab_file" > "$jobs_file"
   python3 -I -S -X utf8 - "$jobs_file" <<'PY'
 import json
 import sys
@@ -4262,6 +4622,7 @@ validate_cron_time() {
   [[ "$time_value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "Invalid time '$time_value' (expected HH:MM, 24-hour)"
 }
 
+# Print the expression as one line of five single-spaced fields.
 validate_cron_expression() {
   local expression=${1:-}
   python3 -I -S -X utf8 - "$expression" <<'PY'
@@ -4270,8 +4631,7 @@ import sys
 parts = sys.argv[1].split()
 if len(parts) != 5:
     raise SystemExit(1)
-if any(part.strip() == '' for part in parts):
-    raise SystemExit(1)
+print(' '.join(parts))
 PY
 }
 
@@ -4368,42 +4728,41 @@ cron_touch_command_label() {
   fi
 }
 
-cron_resolve_codex_bin() {
-  local resolved
-  resolved=$(command -v "$CODEX_AUTH_CODEX_BIN" 2>/dev/null || true)
-  [[ -n "$resolved" ]] || die "Required command not found: $CODEX_AUTH_CODEX_BIN"
-  python3 -I -S -X utf8 - "$resolved" <<'PY'
-import os
-import sys
-
-print(os.path.abspath(sys.argv[1]))
-PY
-}
-
+# The crontab command for a job. It needs Python but never runs codex, so PATH
+# starts with the real interpreter's directory, not a shim's.
 cron_runner_command() {
   local job_id=$1
   local target=$2
-  local script_path codex_bin codex_dir codex_name cron_path command_parts=()
+  local script_path
   script_path=$(resolve_current_executable_path "${BASH_SOURCE[0]:-$0}") || die "Unable to resolve the current executable path"
-  codex_bin=$(cron_resolve_codex_bin)
-  codex_dir=$(CDPATH= cd -- "$(dirname -- "$codex_bin")" && pwd -P)
-  codex_name=$(basename -- "$codex_bin")
-  cron_path="${CODEX_AUTH_CRON_PATH:-$codex_dir:$DEFAULT_CRON_BASE_PATH}"
+  python3 -I -S -X utf8 - "$job_id" "$target" "$script_path" "$CODEX_HOME" "$HOME/.codex" "$CRON_LOG_FILE" \
+    "${CODEX_AUTH_CRON_PATH:-}" "$DEFAULT_CRON_BASE_PATH" "$(command -v python3)" <<'PY'
+import os
+import re
+import shlex
+import sys
 
-  if [[ "$CODEX_HOME" != "$HOME/.codex" ]]; then
-    command_parts+=("CODEX_HOME=$(shell_quote "$CODEX_HOME")")
-  fi
-  command_parts+=("PATH=$(shell_quote "$cron_path")")
-  if [[ "$codex_name" != "codex" || "$CODEX_AUTH_CODEX_BIN" != "codex" ]]; then
-    command_parts+=("CODEX_AUTH_CODEX_BIN=$(shell_quote "$codex_name")")
-  fi
-  command_parts+=("$(shell_quote "$script_path")")
-  command_parts+=("cron")
-  command_parts+=("run")
-  command_parts+=("$(shell_quote "$job_id")")
-  command_parts+=("$(shell_quote "$target")")
+job_id, target, script, home, default_home, log, path, base_path, python = sys.argv[1:]
+if not path:
+    python_dir = os.path.dirname(sys.executable or '')
+    # Homebrew's sys.executable directory can lack the unversioned name.
+    if not os.access(os.path.join(python_dir, 'python3'), os.X_OK):
+        python_dir = os.path.dirname(os.path.abspath(python))
+    path = python_dir + ':' + base_path
+# cron starts in $HOME: an empty or relative entry would run files from there.
+if not all(entry.startswith('/') for entry in path.split(':')):
+    raise SystemExit(f"codex-auth: every entry of the cron PATH must be absolute: {path}")
 
-  printf '%s >> %s 2>&1\n' "${command_parts[*]}" "$(shell_quote "$CRON_LOG_FILE")"
+quote = shlex.quote
+words = [] if home == default_home else ['CODEX_HOME=' + quote(home)]
+words += ['PATH=' + quote(path), quote(script), 'cron', 'run', quote(job_id), quote(target)]
+command = ' '.join(words) + f' >> {quote(log)} 2>&1'
+# cron ends the command at a bare % even inside quotes, and has no way to
+# express a line break or a backslash right before a %.
+if re.search(r'[\r\n]|\\%', command):
+    raise SystemExit('codex-auth: cron cannot run a path that contains a line break or a backslash before %')
+print(command.replace('%', r'\%'))
+PY
 }
 
 cron_print_preview() {
@@ -4497,7 +4856,9 @@ cron_install_job_locked() {
   local assume_yes=$6
 
   cron_validate_target "$target"
-  mkdir -p "$CRON_DIR"
+  # cron starts the job in $HOME, so relative paths must be resolved now.
+  [[ "$CODEX_HOME" == /* ]] || CODEX_HOME="$PWD/$CODEX_HOME"
+  [[ "$CRON_LOG_FILE" == /* ]] || CRON_LOG_FILE="$PWD/$CRON_LOG_FILE"
 
   local crontab_file new_crontab_file cron_expr schedule_description base_id job_id runner_command
   crontab_file=$(mktemp)
@@ -4505,8 +4866,7 @@ cron_install_job_locked() {
   cron_read_current > "$crontab_file"
 
   if [[ "$schedule_type" == "custom" ]]; then
-    validate_cron_expression "$custom_expression" || die "Invalid custom cron expression '$custom_expression' (expected five fields)"
-    cron_expr="$custom_expression"
+    cron_expr=$(validate_cron_expression "$custom_expression") || die "Invalid custom cron expression '$custom_expression' (expected five fields)"
   else
     cron_expr=$(cron_expr_from_time "$schedule_type" "$time_value")
   fi
@@ -4546,6 +4906,8 @@ cron_install_job_locked() {
     printf '# END codex-auth touch %s\n' "$job_id"
   } >> "$new_crontab_file"
 
+  # The job's own redirect fails before codex-auth starts if this is missing.
+  mkdir -p "$(dirname -- "$CRON_LOG_FILE")"
   cron_install_file "$new_crontab_file"
   rm -f "$crontab_file" "$new_crontab_file"
   note "Installed codex-auth touch cron job '$job_id'"
@@ -4741,7 +5103,6 @@ cron_prompt_custom_expression() {
   fi
   reply=$(wizard_read_line "Cron fields (minute hour day-of-month month day-of-week; e.g. 30 8 * * 1,3,5)" "")
   validate_cron_expression "$reply" || die "Invalid custom cron expression '$reply' (expected five fields)"
-  printf '%s\n' "$reply"
 }
 
 cron_setup_command() {
@@ -4826,56 +5187,13 @@ cron_confirm_delete() {
 cron_delete_jobs_locked() {
   local delete_all=$1
   shift
-  local -a ids=("$@")
   local crontab_file new_crontab_file deleted_file
   crontab_file=$(mktemp)
   new_crontab_file=$(mktemp)
   deleted_file=$(mktemp)
   cron_read_current > "$crontab_file"
 
-  python3 -I -S -X utf8 - "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "${ids[@]}" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-in_path = Path(sys.argv[1])
-out_path = Path(sys.argv[2])
-deleted_path = Path(sys.argv[3])
-delete_all = sys.argv[4] == '1'
-ids = set(sys.argv[5:])
-
-lines = in_path.read_text(encoding='utf-8').splitlines() if in_path.exists() else []
-out = []
-deleted = []
-i = 0
-while i < len(lines):
-    line = lines[i]
-    match = re.match(r'^# BEGIN codex-auth touch ([A-Za-z0-9._-]+)\s*$', line)
-    if not match:
-        out.append(line)
-        i += 1
-        continue
-
-    job_id = match.group(1)
-    block = [line]
-    i += 1
-    complete = False
-    while i < len(lines):
-        block.append(lines[i])
-        if re.match(rf'^# END codex-auth touch {re.escape(job_id)}\s*$', lines[i]):
-            complete = True
-            i += 1
-            break
-        i += 1
-
-    if complete and (delete_all or job_id in ids):
-        deleted.append(job_id)
-    else:
-        out.extend(block)
-
-out_path.write_text('\n'.join(out) + ('\n' if out else ''), encoding='utf-8')
-deleted_path.write_text('\n'.join(deleted) + ('\n' if deleted else ''), encoding='utf-8')
-PY
+  cron_blocks_python delete "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "$@"
 
   if [[ ! -s "$deleted_file" ]]; then
     rm -f "$crontab_file" "$new_crontab_file" "$deleted_file"
@@ -5035,13 +5353,12 @@ update_self() {
 
   installer_args=(--bin-dir "$bin_dir")
 
-  if [[ "$(basename -- "$bin_dir")" == "bin" ]]; then
+  completion_dir=$INSTALLED_COMPLETION_DIR
+  if [[ -z "$completion_dir" && "$(basename -- "$bin_dir")" == "bin" ]]; then
     completion_dir="$parent_dir/share/bash-completion/completions"
-    if [[ -f "$completion_dir/codex-auth" ]]; then
-      installer_args+=(--completion-dir "$completion_dir")
-    else
-      installer_args+=(--skip-completions)
-    fi
+  fi
+  if [[ -n "$completion_dir" && -f "$completion_dir/codex-auth" ]]; then
+    installer_args+=(--completion-dir "$completion_dir")
   else
     installer_args+=(--skip-completions)
   fi
@@ -5185,7 +5502,7 @@ maybe_check_for_update() {
   fi
   if [[ "${CODEX_AUTH_FORCE_UPDATE_CHECK:-0}" != "1" ]]; then
     # Interactive sessions only: never prompt inside scripts, pipes, or cron.
-    [[ -t 0 && -t 2 ]] || return 0
+    [[ -t 0 && -t 1 && -t 2 ]] || return 0
   fi
   have_cmd curl || return 0
   update_check_due || return 0
@@ -5213,7 +5530,8 @@ maybe_check_for_update() {
   read -r reply || reply="n"
   case "$reply" in
     ""|y|Y|yes|YES|Yes)
-      if update_self; then
+      # A subshell, because update_self can die and the command must still run.
+      if (update_self); then
         note "Re-run your command."
         exit 0
       fi

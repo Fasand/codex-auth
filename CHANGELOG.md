@@ -6,6 +6,46 @@ Newest releases go at the top.
 
 - The limit columns of `list` and `refresh` now say what the number means: `5h LEFT` and `WEEK LEFT` instead of `LIMIT` and `LIMIT 2`. A column with different windows says `LEFT`, and each cell names its window as before. The profile picker says `LEFT` too.
 
+## 0.15.5 - 2026-12-23
+
+- Error messages no longer repeat what the server said, because that text can contain a token. They name the kind of error instead, and so do the log and the saved usage file.
+- One odd value in the usage data no longer breaks the whole `list` table, and one malformed session record no longer stops `stats`.
+- A session file that could not be read is tried again next time. Before, `stats` remembered it as empty.
+
+## 0.15.4 - 2026-12-23
+
+- A refresh token is sent only once. If the server may have used it (a dropped connection, a server error, half a reply), `refresh-tokens` and `touch` refuse to send it again and keep the reply privately beside the profile. A refusal that did not use the token, such as a rate limit, can be tried again. `home` does not move a login whose token may be spent.
+- New tokens are installed only if they belong to the same user and workspace. A login that does not say who it belongs to is no longer saved over a profile of a known user.
+- `refresh-tokens` sends the newer of the saved and the live login, compares times across time zones, and does not log you in again if you logged out meanwhile.
+- `refresh-tokens` leaves a login that is about to expire to a running Codex that uses it. `--force` refreshes anyway.
+- In a batch, a profile without a login, a damaged one, or two profiles that hold the same login no longer stop the others. An API key as the default login no longer blocks saved profiles.
+- A refresh that could not be saved is reported, with the place where the new login is. An earlier failure stays visible until the login is really renewed.
+- `reset` spends a credit only of the login whose limits it showed.
+
+## 0.15.3 - 2026-12-23
+
+- Logins are written in one step, readable only by you, and the profile folder is closed to other users. A failed or interrupted `save`, `switch` or `touch` no longer leaves a half-written login behind.
+- `save` and `switch` refuse a damaged login and keep the working one.
+- `add <name>` refuses to replace a saved profile with a different account, or with an incomplete login. If the login that was active before belongs to no profile, it is kept and its path is printed; before, it was deleted.
+- An interrupted `add` that renewed the active account keeps the new login. Before, it put the spent one back.
+- `touch` leaves a login made while it ran in place, and an interrupted `touch` leaves no copy of a login in the temp folder.
+- `remove` deletes only folders that hold a saved profile. An interrupted `codex-auth home` move can be finished by running it again.
+
+## 0.15.2 - 2026-12-23
+
+- Cron edits hold one kernel `flock` per crontab from read to install, whichever `CODEX_HOME` they use, so two edits cannot drop each other's jobs and an interrupted setup no longer blocks later ones.
+- `cron add`, `setup` and `delete` stop without writing when the crontab cannot be read. Before, a silent failure passed for an empty crontab and the next install replaced it.
+- `cron delete` leaves a damaged managed block, and every line around it, unchanged; `cron list` names it.
+- Generated jobs put the Python interpreter's directory first on `PATH` instead of codex's (which became the current directory when codex was missing), escape `%`, use absolute home and log paths, and keep a custom schedule on one line.
+- The installer refuses destinations where the completion script would overwrite the executable, requires Python 3.8 or newer, and works on Bash 3.2 when nothing is left to install. `cron delete --all` works on Bash 3.2 too.
+- `codex-auth update` updates completions installed with `--completion-dir`. A failed automatic update no longer stops the command you ran, and piped commands never get the update prompt.
+- `install.sh` run from a checkout now honours `--from` and `CODEX_AUTH_INSTALL_FROM`. It used to install the checkout's own files anyway.
+- `codex-auth update` no longer mistakes files that another local user left in `/tmp` for a checkout and installs them.
+
+## 0.15.1 - 2026-12-23
+
+- `codex-auth add <name> --paste-callback` no longer hangs after the URL is pasted. Codex answers the callback with a redirect to its own success page and exits only once that page is opened; codex-auth now follows it.
+
 ## 0.15.0 - 2026-12-14
 
 - `codex-auth add <name> --paste-callback` signs in with the browser on any machine (over Tailscale, from a phone) when device-code login is not available. Open the printed sign-in URL there; the browser ends on an error page at `http://localhost:1455/auth/callback?code=...`; paste that URL back and codex-auth forwards it to the login server on this machine. It accepts only a localhost callback URL with a code and state.
