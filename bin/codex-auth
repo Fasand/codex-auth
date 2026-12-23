@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.15.6"
+APP_VERSION="0.15.7"
 # install.sh records the completion directory here, so update can reuse it.
 INSTALLED_COMPLETION_DIR=""
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
@@ -454,6 +454,19 @@ def jwt_claims(token):
             return {}
     return {}
 
+def open_with_login(req, timeout):
+    # urllib repeats the login's headers wherever a redirect points.
+    import urllib.request
+    from urllib.parse import urlsplit
+
+    class SameServer(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if urlsplit(newurl)[:2] == urlsplit(req.full_url)[:2]:
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+            return None  # ends as an HTTP error
+
+    return urllib.request.build_opener(SameServer).open(req, timeout=timeout)
+
 mismatch = f"Cannot verify the login for '{profile_name}'"
 
 def user_claims(claims):
@@ -867,7 +880,7 @@ def fetch_reset_credits():
         return None
     try:
         req = urllib.request.Request(url, headers=request_headers())
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with open_with_login(req, timeout=10) as resp:
             data = json.loads(resp.read().decode('utf-8', 'replace'))
         credits = data.get('credits') or []
         return {
@@ -892,7 +905,7 @@ last_error = None
 for url in urls:
     req = urllib.request.Request(url, headers=request_headers())
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with open_with_login(req, timeout=20) as resp:
             raw = resp.read().decode('utf-8', 'replace')
             data = json.loads(raw)
             if not isinstance(data, dict):
@@ -2828,12 +2841,16 @@ PY
 # on this machine. Signing in from another machine (Tailscale, a phone) ends on
 # an error page there; the URL in its address bar still carries code and state.
 # --paste-callback reads that URL and forwards it to the local login server
-# (SP-3797). Prints the port and the URL, or fails on anything else.
+# (SP-3797). Prints the port and the URL, or fails on anything else. The URL
+# never becomes a process argument: other users can read those.
 callback_local_url() {
-  python3 -I -S -X utf8 - "$1" <<'PY2'
+  CODEX_AUTH_CALLBACK=$1 python3 -I -S -X utf8 - <<'PY2'
+import os
 import sys
 from urllib.parse import urlsplit, parse_qs
-raw = sys.argv[1].strip().strip('"\'<>')
+raw = os.environ['CODEX_AUTH_CALLBACK'].strip().strip('"\'<>')
+if any(c <= ' ' or c in '"\\' for c in raw):  # would end the quoted URL in curl's config
+    sys.exit(1)
 try:
     u = urlsplit(raw)
     port = u.port
@@ -2875,7 +2892,8 @@ run_login_paste_callback() {
     # exits only once that page is fetched (SP-4026). A hosted https page is not
     # fetched: curl exits 1 there, and codex has already finished by then.
     curl_status=0
-    curl -fsSL --proto-redir =http --max-time 30 --retry 5 --retry-connrefused --retry-delay 1 --resolve "localhost:$port:127.0.0.1" -o /dev/null "$local_url" 2>/dev/null || curl_status=$?
+    printf 'url = "%s"\n' "$local_url" \
+      | curl -fsSL --noproxy '*' --proto-redir =http --max-time 30 --retry 5 --retry-connrefused --retry-delay 1 --resolve "localhost:$port:127.0.0.1" -o /dev/null -K - 2>/dev/null || curl_status=$?
     (( curl_status > 1 )) || break
     kill -0 "$ADD_LOGIN_PID" 2>/dev/null || break
     note "The login server did not accept the URL (an old or reused link?); sign in again and paste the new URL"
@@ -3092,7 +3110,7 @@ def call(url, body=None):
         data = json.dumps(body).encode('utf-8')
         req_headers['Content-Type'] = 'application/json'
     req = urllib.request.Request(url, data=data, headers=req_headers, method='GET' if data is None else 'POST')
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with open_with_login(req, timeout=30) as resp:
         return json.loads(resp.read().decode('utf-8', 'replace'))
 
 
@@ -4622,14 +4640,16 @@ validate_cron_time() {
   [[ "$time_value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "Invalid time '$time_value' (expected HH:MM, 24-hour)"
 }
 
-# Print the expression as one line of five single-spaced fields.
+# Print the expression as one line of five single-spaced fields. Only characters
+# of a time field: "@reboot command ..." or "NAME=..." would not be a schedule.
 validate_cron_expression() {
   local expression=${1:-}
   python3 -I -S -X utf8 - "$expression" <<'PY'
+import re
 import sys
 
 parts = sys.argv[1].split()
-if len(parts) != 5:
+if len(parts) != 5 or not all(re.fullmatch('[0-9A-Za-z*,/~-]+', part) for part in parts):
     raise SystemExit(1)
 print(' '.join(parts))
 PY
