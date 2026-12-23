@@ -2,6 +2,15 @@
 
 Newest releases go at the top.
 
+## 0.15.3 - 2026-12-23
+
+- Logins are written in one step, readable only by you, and the profile folder is closed to other users. A failed or interrupted `save`, `switch` or `touch` no longer leaves a half-written login behind.
+- `save` and `switch` refuse a damaged login and keep the working one.
+- `add <name>` refuses to replace a saved profile with a different account, or with an incomplete login. If the login that was active before belongs to no profile, it is kept and its path is printed; before, it was deleted.
+- An interrupted `add` that renewed the active account keeps the new login. Before, it put the spent one back.
+- `touch` leaves a login made while it ran in place, and an interrupted `touch` leaves no copy of a login in the temp folder.
+- `remove` deletes only folders that hold a saved profile. An interrupted `codex-auth home` move can be finished by running it again.
+
 ## 0.15.2 - 2026-12-23
 
 - Cron edits hold one kernel `flock` per crontab from read to install, whichever `CODEX_HOME` they use, so two edits cannot drop each other's jobs and an interrupted setup no longer blocks later ones.
