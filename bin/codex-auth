@@ -3659,6 +3659,7 @@ refresh_tokens_python() {
     "$DEFAULT_REFRESH_TOKENS_MIN_VALID_SECONDS" "$snapshot_path" <<'PY'
 import http.client
 import os
+import signal
 import subprocess
 import tempfile
 import urllib.error
@@ -3750,6 +3751,19 @@ body = json.dumps({
 req = urllib.request.Request(token_url, data=body, headers={'Content-Type': 'application/json'})
 label = f" for '{profile_name}'" if profile_name else ''
 kept = f"{store.name} unchanged"
+fd = None
+
+
+def stopped(signum, _frame):
+    if fd is not None:
+        release()  # nothing was sent yet
+    sys.exit(128 + signum)
+
+
+# Not where the caller ignores them, such as SIGHUP under nohup.
+signals = [s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN]
+for s in signals:
+    signal.signal(s, stopped)
 try:
     fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 except OSError:
@@ -3785,7 +3799,10 @@ def tracked_send(self, payload):
             self.connect()
         finally:
             connecting = False
-    if not connecting:
+    if not connecting and not sent:
+        # From here on, stopping would lose the reply and with it the login.
+        for s in signals:
+            signal.signal(s, signal.SIG_IGN)
         sent = True
     plain_send(self, payload)
 
