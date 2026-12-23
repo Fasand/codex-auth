@@ -2353,6 +2353,8 @@ home_command() {
     auth=$(profile_auth_path "$name")
     [[ -f "$auth" ]] || die "Unknown profile '$name' or missing auth.json"
     live_auth_matches_profile "$auth" "$(profile_meta_path "$name")" home || die "Cannot verify the login for '$name'; home unchanged"
+    # The record that blocks a spent token stays beside the snapshot: a move would lose it.
+    check_home_launch "$name" "$auth" || exit 1
     if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" maybe; }; then
       die "Profile '$name' is active; switch to another snapshot before moving it"
     fi
