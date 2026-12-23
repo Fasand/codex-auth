@@ -2,6 +2,13 @@
 
 Newest releases go at the top.
 
+## 0.15.7 - 2026-12-23
+
+- Tab completion offers only valid profile names and cron job ids. Before, a folder or crontab line named like a shell command could run it.
+- A login is no longer sent along when the usage or reset server redirects to another server; the request fails instead.
+- The URL pasted for `--paste-callback` goes straight to the login server on this machine: never through a proxy, and never as a process argument, which other users can read.
+- `cron add --schedule` accepts only the characters of a time field, so `@reboot <command>` or `NAME=...` is refused.
+
 ## 0.15.6 - 2026-12-23
 
 - The limit columns of `list` and `refresh` now say what the number means: `5h LEFT` and `WEEK LEFT` instead of `LIMIT` and `LIMIT 2`. A column with different windows says `LEFT`, and each cell names its window as before. The profile picker says `LEFT` too.

@@ -13,8 +13,10 @@ _codex_auth_profile_names() {
         env) [[ -L "$d/auth.json" ]] || continue ;;
         switch|save|rename|remove|rm|delete) [[ ! -L "$d/auth.json" ]] || continue ;;
       esac
+      # compgen -W and the command line both run shell syntax in a name.
+      [[ ${d##*/} =~ ^[A-Za-z0-9._-]+$ ]] || continue
       case ${d##*/} in
-        .*) [[ ${d##*/} =~ ^[A-Za-z0-9._-]+$ && -f "$d/auth.json" ]] || continue ;;
+        .*) [[ -f "$d/auth.json" ]] || continue ;;
       esac
       basename "$d"
     done
@@ -22,7 +24,7 @@ _codex_auth_profile_names() {
 }
 
 _codex_auth_cron_job_ids() {
-  crontab -l 2>/dev/null | sed -n 's/^# BEGIN codex-auth touch //p'
+  crontab -l 2>/dev/null | sed -n 's/^# BEGIN codex-auth touch \([A-Za-z0-9._-]*\)$/\1/p'
 }
 
 _codex_auth_completion() {

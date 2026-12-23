@@ -2,7 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.6"
+EXPECTED_VERSION="0.15.7"
+
+# Inside tmux, the pickers would open a real fzf popup instead of the stub.
+unset TMUX TMUX_PANE
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -31,7 +34,7 @@ assert_not_contains() {
 
 make_stub_codex_dir() {
   local dir
-  dir=$(mktemp -d)
+  dir=$(mktemp -d) || return 1
   cat > "$dir/codex" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -56,7 +59,7 @@ SCRIPT
 
 make_fake_crontab_dir() {
   local dir
-  dir=$(mktemp -d)
+  dir=$(mktemp -d) || return 1
   cat > "$dir/crontab" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -82,7 +85,7 @@ SCRIPT
 
 make_failing_crontab_dir() {
   local dir
-  dir=$(mktemp -d)
+  dir=$(mktemp -d) || return 1
   cat > "$dir/crontab" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -98,7 +101,7 @@ SCRIPT
 
 make_stub_whiptail_dir() {
   local dir
-  dir=$(mktemp -d)
+  dir=$(mktemp -d) || return 1
   cat > "$dir/whiptail" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -616,7 +619,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-23"
+  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2026-12-23" ]] || fail "the current release is not first in the changelog"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -880,7 +883,7 @@ PY
 make_rotating_touch_codex() {
   # codex exec stub: rotates the live refresh token to rt_touched_<account>.
   local dir
-  dir=$(mktemp -d)
+  dir=$(mktemp -d) || return 1
   cat > "$dir/codex" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -2644,7 +2647,7 @@ test_re_running_the_installer_updates_in_place() {
 make_remote_release_fixture() {
   local version=$1
   local remote_dir
-  remote_dir=$(mktemp -d)
+  remote_dir=$(mktemp -d) || return 1
   mkdir -p "$remote_dir/bin" "$remote_dir/completions"
   sed "s/^APP_VERSION=.*/APP_VERSION=\"$version\"/" "$ROOT_DIR/bin/codex-auth" > "$remote_dir/bin/codex-auth"
   cp "$ROOT_DIR/install.sh" "$remote_dir/install.sh"
@@ -4139,6 +4142,116 @@ test_limit_headers_say_what_is_left() (
   ! grep -n 'LIMIT 2' "$cli" || fail "a header still says LIMIT"
 )
 
+test_logins_are_not_sent_to_another_server() (
+  setup_home_profiles
+  local output
+  export MOCK_LOG="$HOME/requests"
+  # "first" redirects /stay to itself and everything else to "second".
+  python3 -I -S -u - "$HOME/port" <<'PY' >/dev/null 2>&1 &
+import http.server
+import json
+import os
+import sys
+import threading
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.rfile.read(int(self.headers.get('Content-Length') or 0))
+        name = 'first' if self.server is first else 'second'
+        with open(os.environ['MOCK_LOG'], 'a') as log:
+            print(name, self.path, self.headers.get('Authorization'), self.headers.get('ChatGPT-Account-Id'), file=log)
+        if name == 'first' and self.path != '/here' and self.path != '/reset-credits':
+            port = first.server_port if self.path == '/stay' else second.server_port
+            self.send_response(302)
+            self.send_header('Location', f'http://127.0.0.1:{port}/here')
+            self.end_headers()
+            return
+        body = json.dumps({
+            'plan_type': 'plus', 'code': 'reset',
+            'rate_limit_reset_credits': {'available_count': 1, 'applicable_available_count': 1},
+            'credits': [{'id': 'c', 'status': 'available', 'expires_at': '2026-12-12T20:44:07Z'}],
+            'rate_limit': {'primary_window': {'used_percent': 16}, 'secondary_window': {'used_percent': 39}},
+        }).encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    do_POST = do_GET
+
+first, second = (http.server.HTTPServer(('127.0.0.1', 0), Handler) for _ in range(2))
+threading.Thread(target=second.serve_forever, daemon=True).start()
+with open(sys.argv[1] + '.tmp', 'w') as fh:
+    fh.write(str(first.server_port))
+os.replace(sys.argv[1] + '.tmp', sys.argv[1])
+first.serve_forever()
+PY
+  server_pid=$!
+  trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+  wait_for_file "$HOME/port" || fail "mock server did not start"
+  local base="http://127.0.0.1:$(cat "$HOME/port")"
+  # Usage, then the credit list, then the redeem request.
+  ! CODEX_AUTH_USAGE_URL="$base/away" "$cli" refresh beta >/dev/null 2>&1 || fail "usage followed a redirect to another server"
+  CODEX_AUTH_USAGE_URL="$base/stay" CODEX_AUTH_RESET_CREDITS_URL="$base/away" "$cli" refresh beta >/dev/null 2>&1 || fail "a redirect on the same server failed"
+  ! output=$(CODEX_AUTH_USAGE_URL="$base/stay" CODEX_AUTH_RESET_CREDITS_URL="$base/reset-credits" "$cli" reset beta --yes 2>&1) || fail "reset followed a redirect to another server: $output"
+  grep -q '^first /reset-credits/consume' "$MOCK_LOG" || fail "the test never reached the redeem request: $output"
+  ! grep '^second' "$MOCK_LOG" || fail "sent a login to another server"
+)
+
+test_pasted_callback_stays_private() {
+  local home_dir stub_dir output port name real
+  home_dir=$(mktemp -d)
+  stub_dir=$(mktemp -d)
+  write_paste_login_stub "$stub_dir"
+  # Other users can read the arguments of every process.
+  for name in python3 curl; do
+    real=$(command -v "$name")
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s"\nexec "%s" "$@"\n' "$stub_dir/arguments" "$real" > "$stub_dir/$name"
+    chmod +x "$stub_dir/$name"
+  done
+  port=$(free_port)
+  output=$(printf '%s\n' "http://localhost:$port/auth/callback?code=c0de&state=st4te&x=\"y" "http://localhost:$port/auth/callback?code=c0de&state=st4te" \
+    | PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" CODEX_STUB_PORT="$port" NO_COLOR=1 \
+    http_proxy=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \
+    CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/unreachable" \
+    bash "$ROOT_DIR/bin/codex-auth" add pasteprof --paste-callback 2>&1) || fail "the callback went to the proxy: $output"
+  assert_contains "$output" "not a localhost /auth/callback URL"
+  assert_not_contains "$(cat "$stub_dir/arguments")" "c0de"
+  assert_contains "$output" "Saved profile 'pasteprof'"
+}
+
+test_completion_never_runs_names() (
+  setup_home_profiles
+  local words
+  mkdir "$profiles/\$(touch pwned)" "$profiles/\`touch pwned\`" "$profiles/two words"
+  mkdir "$HOME/stub"
+  printf '%s\n' '#!/bin/bash' "echo '# BEGIN codex-auth touch \$(touch pwned)'" "echo '# BEGIN codex-auth touch daily-0830-all'" > "$HOME/stub/crontab"
+  chmod +x "$HOME/stub/crontab"
+  cd "$HOME"
+  for words in "switch " "touch " "cron run " "cron delete "; do
+    PATH="$HOME/stub:$PATH" /bin/bash -c 'source "$1"; COMP_WORDS=(codex-auth $2 ""); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); _codex_auth_completion; printf "%s\n" "${COMPREPLY[@]}"' \
+      _ "$ROOT_DIR/completions/codex-auth.bash" "$words" > "$HOME/offered"
+    [[ ! -e pwned ]] || fail "completing '$words' ran a command"
+    ! grep -Ev '^[A-Za-z0-9._-]+$' "$HOME/offered" || fail "completing '$words' offered text the shell would run"
+    grep -Eq '^(alpha|daily-0830-all)$' "$HOME/offered" || fail "completing '$words' lost the real names"
+  done
+)
+
+test_cron_schedule_is_not_a_command() (
+  setup_cron_fixture
+  local schedule output
+  echo '# mine' > "$HOME/crontab"
+  cp "$HOME/crontab" "$HOME/crontab.before"
+  for schedule in '@reboot touch pwned ; true' 'PATH=/tmp * * * *' '# * * * *' '0 0 * * %'; do
+    ! output=$(/bin/bash "$cli" cron add --schedule "$schedule" --yes 2>&1) || fail "accepted '$schedule' as a schedule"
+    assert_contains "$output" "Invalid custom cron expression"
+    cmp "$HOME/crontab.before" "$HOME/crontab" || fail "wrote '$schedule' to the crontab"
+  done
+  for schedule in '*/15 0-6,22 1 JAN-mar mon' '0~59 4 * * 1-5/2'; do
+    /bin/bash "$cli" cron add --schedule "$schedule" --yes >/dev/null 2>&1 || fail "refused the schedule '$schedule'"
+    grep -Fq "$schedule " "$HOME/crontab" || fail "lost the schedule '$schedule'"
+  done
+)
+
 main() {
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
@@ -4283,6 +4396,10 @@ main() {
   test_odd_usage_values_do_not_break_the_table
   test_stats_skip_malformed_records_and_failed_reads
   test_limit_headers_say_what_is_left
+  test_logins_are_not_sent_to_another_server
+  test_pasted_callback_stays_private
+  test_completion_never_runs_names
+  test_cron_schedule_is_not_a_command
 }
 
 main "$@"
