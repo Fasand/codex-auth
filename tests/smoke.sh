@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.2"
+EXPECTED_VERSION="0.15.3"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -1292,24 +1292,26 @@ test_home_rejects_active_and_duplicate_logins_before_moving_anything() (
 
 test_home_add_updates_one_login_and_preserves_unmatched_logins() (
   setup_home_profiles
-  local output auth="$homes/beta/auth.json"
+  local output jwt auth="$homes/beta/auth.json"
   "$cli" home beta >/dev/null
   export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
   printf '%s\n' '#!/bin/bash' '[[ $1 == login ]] || exit 1' '[[ ${2:-} == status ]] || cp "$HOME/incoming" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
   chmod +x "$CODEX_AUTH_CODEX_BIN"
   cp "$CODEX_HOME/auth.json" "$HOME/default.before"
-  printf '{"tokens":{"account_id":"acct_beta","access_token":"%sfresh","id_token":"%s"}}\n' "$beta_id" "$beta_id" > "$HOME/incoming"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%sfresh","refresh_token":"rt_1","id_token":"%s"}}\n' "$beta_id" "$beta_id" > "$HOME/incoming"
   output=$("$cli" add another 2>&1)
   assert_contains "$output" "already saved as 'beta'"
   [[ ! -e "$profiles/another" && -L "$profiles/beta/auth.json" ]] || fail "add duplicated the home login"
   cmp -s "$HOME/incoming" "$auth" || fail "add did not update beta"
   cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "add changed the default login"
-  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt '' sub_beta 1900000000)" > "$HOME/incoming"
+  jwt=$(make_jwt '' sub_beta 1900000000)
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%s","refresh_token":"rt_3","id_token":"%s"}}\n' "$jwt" "$jwt" > "$HOME/incoming"
   output=$("$cli" add beta 2>&1) || fail "add rejected a matching subject"
   cmp -s "$HOME/incoming" "$auth" || fail "add did not renew beta"
   grep -q 'beta@example.com' "$profiles/beta/meta.json" || fail "renewal lost saved email"
   cp "$auth" "$HOME/beta.before"
-  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s"}}\n' "$(make_jwt '' sub_other 1900000000)" > "$HOME/incoming"
+  jwt=$(make_jwt '' sub_other 1900000000)
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%s","refresh_token":"rt_3","id_token":"%s"}}\n' "$jwt" "$jwt" > "$HOME/incoming"
   if output=$("$cli" add beta 2>&1); then fail "add replaced an unrelated home"; fi
   assert_contains "$output" "Login does not match"
   cmp -s "$HOME/incoming" "$CODEX_HOME"/auth.json.unmatched.* || fail "lost unmatched login"
@@ -1329,12 +1331,12 @@ test_home_add_updates_one_login_and_preserves_unmatched_logins() (
   # Fail only the final installation, even when the suite runs as root.
   printf '%s\n' '#!/bin/bash' '[[ ${!#} != "$HOME/.codex-homes/beta/auth.json" ]] || exit 1' 'exec /bin/mv "$@"' > "$HOME/mv"
   chmod +x "$HOME/mv"
-  printf '{"tokens":{"account_id":"acct_beta","access_token":"%snewer","id_token":"%s"}}\n' "$beta_id" "$beta_id" > "$HOME/incoming"
+  printf '{"tokens":{"account_id":"acct_beta","access_token":"%snewer","refresh_token":"rt_2","id_token":"%s"}}\n' "$beta_id" "$beta_id" > "$HOME/incoming"
   if output=$(PATH="$HOME:$PATH" "$cli" add beta 2>&1); then fail "add ignored failed installation"; fi
   assert_contains "$output" "Could not update home"
-  cmp -s "$HOME/incoming" "${output##*kept at }" || fail "lost login after failed installation"
+  assert_contains "$output" "Kept renewed login in home for 'beta'"
+  cmp -s "$HOME/incoming" "$auth" || fail "lost login after failed installation"
   cmp -s "$HOME/default.before" "$CODEX_HOME/auth.json" || fail "failed installation changed default login"
-  cmp -s "$HOME/beta.before" "$auth" || fail "failed installation changed beta"
   [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "failed installation changed marker"
 )
 
@@ -3551,6 +3553,182 @@ test_installer_uses_the_named_source_from_a_checkout() {
   assert_contains "$(bash "$source_dir/codex-auth-install.a1b2c3" --check-deps --skip-completions 2>&1)" ", remote)"
 }
 
+file_mode() { python3 -I -S -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }
+
+# A codex whose login writes $HOME/incoming; with a signal name in
+# $HOME/signal it then interrupts codex-auth.
+make_login_stub() {
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' '[[ ${2:-} != status ]] || exit 0' 'cp "$HOME/incoming" "$CODEX_HOME/auth.json"' \
+    '[[ ! -e "$HOME/signal" ]] || kill -TERM "$PPID"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+}
+
+test_logins_are_written_private_and_whole() (
+  setup_home_profiles
+  local output bad live="$CODEX_HOME/auth.json"
+  # What older versions left behind: readable folders and files.
+  chmod 755 "$CODEX_HOME/accounts" "$profiles" "$profiles/alpha" "$profiles/beta"
+  chmod 644 "$live" "$profiles/alpha/auth.json" "$profiles/beta/auth.json"
+  "$cli" switch beta >/dev/null 2>&1 || fail "switch failed"
+  [[ "$(file_mode "$live")" == 0o600 ]] || fail "switch left live auth readable"
+  "$cli" save beta >/dev/null 2>&1 || fail "save failed"
+  [[ "$(file_mode "$profiles/beta/auth.json")" == 0o600 ]] || fail "save left the snapshot readable"
+  [[ "$(file_mode "$profiles")" == 0o700 && "$(file_mode "$CODEX_HOME/accounts")" == 0o700 ]] || fail "the profile store is open to others"
+
+  # A damaged file never replaces a good one, in either direction.
+  cp "$live" "$HOME/live.good"
+  cp "$profiles/alpha/auth.json" "$HOME/alpha.good"
+  for bad in '{"tokens":{"access_tok' '{}' '[]' '{"tokens":{"account_id":"acct_alpha"}}'; do
+    printf '%s' "$bad" > "$profiles/alpha/auth.json"
+    ! output=$("$cli" switch alpha 2>&1) || fail "switched to a damaged login: $bad"
+    assert_contains "$output" "Could not switch"
+    cmp "$HOME/live.good" "$live" || fail "a refused switch changed live auth"
+    [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == beta ]] || fail "a refused switch changed the marker"
+    rm -rf "$HOME/beta.good" && cp -R "$profiles/beta" "$HOME/beta.good"
+    printf '%s' "$bad" > "$live"
+    ! output=$("$cli" save beta 2>&1) || fail "saved a damaged login: $bad"
+    diff -r "$HOME/beta.good" "$profiles/beta" || fail "a refused save changed the profile"
+    ! "$cli" save fresh >/dev/null 2>&1 || fail "saved a damaged login under a new name"
+    [[ ! -e "$profiles/fresh" ]] || fail "a refused save left an empty profile"
+    cp "$HOME/live.good" "$live"
+  done
+  # An API key is a login too.
+  printf '{"OPENAI_API_KEY":"sk-test","tokens":null}' > "$live"
+  "$cli" save keyed >/dev/null 2>&1 || fail "refused an API key login"
+  cp "$HOME/live.good" "$live"
+  cp "$HOME/alpha.good" "$profiles/alpha/auth.json"
+
+  # A copy that fails half way leaves the old file in place.
+  mkdir "$HOME/half"
+  printf '%s\n' '#!/bin/bash' 'printf "{\"tok" > "${!#}"; exit 1' > "$HOME/half/cp"
+  chmod +x "$HOME/half/cp"
+  ! PATH="$HOME/half:$PATH" "$cli" switch alpha >/dev/null 2>&1 || fail "switch ignored a failed copy"
+  cmp "$HOME/live.good" "$live" || fail "a failed switch truncated live auth"
+  rm -rf "$HOME/beta.good" && cp -R "$profiles/beta" "$HOME/beta.good"
+  ! PATH="$HOME/half:$PATH" "$cli" save beta >/dev/null 2>&1 || fail "save ignored a failed copy"
+  diff -r "$HOME/beta.good" "$profiles/beta" || fail "a failed save damaged the profile"
+  [[ -z "$(find "$CODEX_HOME" -name '*.tmp.*')" ]] || fail "left staging files: $(find "$CODEX_HOME" -name '*.tmp.*')"
+)
+
+test_add_never_loses_or_replaces_another_login() (
+  setup_home_profiles
+  make_login_stub
+  local output live="$CODEX_HOME/auth.json"
+  cp "$live" "$HOME/alpha.live"
+  cp -R "$profiles/beta" "$HOME/beta.good"
+  # Signed in with the wrong account, or with half a login: beta stays.
+  printf '{"tokens":{"account_id":"acct_new","access_token":"a","refresh_token":"rt_new"}}' > "$HOME/incoming"
+  ! output=$("$cli" add beta 2>&1) || fail "add replaced beta with another account"
+  assert_contains "$output" "different account than 'beta'"
+  cmp "$HOME/incoming" "${output##*kept at }" || fail "lost the other login"
+  printf '{"tokens":{"account_id":"acct_beta","id_token":"%s","access_token":"%s"}}' "$beta_id" "$beta_access" > "$HOME/incoming"
+  ! output=$("$cli" add beta 2>&1) || fail "add accepted a login without a refresh token"
+  assert_contains "$output" "incomplete login"
+  diff -r "$HOME/beta.good" "$profiles/beta" || fail "a refused add changed beta"
+  cmp "$HOME/alpha.live" "$live" || fail "a refused add changed live auth"
+
+  # A damaged snapshot can still be repaired by signing in again.
+  printf '{"tok' > "$profiles/beta/auth.json"
+  sed 's/rt_beta/rt_repaired/' "$HOME/beta.good/auth.json" > "$HOME/incoming"
+  "$cli" add beta >/dev/null 2>&1 || fail "add could not repair a damaged profile"
+  cmp "$HOME/incoming" "$profiles/beta/auth.json" || fail "add did not repair beta"
+  for output in '' '{"profileN' '{"accountId":"acct_alpha","email":"alpha@example.com"}'; do
+    printf '%s' "$output" > "$profiles/beta/meta.json"
+    "$cli" add beta >/dev/null 2>&1 || fail "add refused the right account because of a damaged meta.json: $output"
+    grep -q acct_beta "$profiles/beta/meta.json" || fail "add did not repair meta.json"
+  done
+
+  # The live login belongs to no profile: keep it and say where.
+  printf '{"tokens":{"account_id":"acct_loose","access_token":"l","refresh_token":"rt_loose"}}' > "$live"
+  cp "$live" "$HOME/loose"
+  printf '{"tokens":{"account_id":"acct_gamma","access_token":"g","refresh_token":"rt_gamma"}}' > "$HOME/incoming"
+  output=$("$cli" add gamma 2>&1) || fail "add gamma failed: $output"
+  assert_contains "$output" "was not saved as any profile"
+  cmp "$HOME/loose" "$CODEX_HOME"/auth.json.untracked.* || fail "add deleted the only copy of an unsaved login"
+  [[ ! -e "$live.pre-add" ]] || fail "the kept login blocks the next add"
+
+  # Interrupted after a renewal of the live account: the old chain is spent,
+  # so the new one must stay live and reach the snapshot.
+  touch "$HOME/signal"
+  printf '{"tokens":{"account_id":"acct_gamma","id_token":"","access_token":"g","refresh_token":"rt_gamma2"}}' > "$HOME/incoming"
+  sed "s/rt_alpha/rt_alpha2/" "$HOME/alpha.live" > "$HOME/incoming"
+  cp "$HOME/alpha.live" "$live"
+  printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
+  ! "$cli" add alpha >/dev/null 2>&1 || fail "an interrupted add reported success"
+  cmp "$HOME/incoming" "$live" || fail "an interrupted renewal put the spent login back"
+  cmp "$HOME/incoming" "$profiles/alpha/auth.json" || fail "an interrupted renewal left the spent login in the profile"
+)
+
+test_failed_save_during_add_restores_the_previous_login() (
+  setup_home_profiles
+  make_login_stub
+  local output
+  cp "$CODEX_HOME/auth.json" "$HOME/alpha.live"
+  printf '{"tokens":{"account_id":"acct_gamma","access_token":"g","refresh_token":"rt_gamma"}}' > "$HOME/incoming"
+  printf 'in the way\n' > "$profiles/gamma"
+  ! output=$("$cli" add gamma 2>&1) || fail "add ignored a failed save"
+  cmp "$HOME/alpha.live" "$CODEX_HOME/auth.json" || fail "a failed add did not restore the live login"
+  cmp "$HOME/incoming" "$CODEX_HOME"/auth.json.unmatched.* || fail "a failed add lost the new login"
+)
+
+test_remove_only_deletes_saved_profiles() (
+  setup_home_profiles
+  local output
+  mkdir "$profiles/notes"
+  printf 'keep\n' > "$profiles/notes/todo"
+  ! output=$("$cli" remove notes 2>&1) || fail "remove deleted a folder that is no profile"
+  assert_contains "$output" "does not look like a saved profile"
+  [[ -f "$profiles/notes/todo" ]] || fail "remove deleted an unrelated file"
+  "$cli" remove beta >/dev/null 2>&1 || fail "remove refused a saved profile"
+  [[ ! -e "$profiles/beta" ]] || fail "remove left beta behind"
+)
+
+test_touch_keeps_a_login_made_meanwhile() (
+  setup_home_profiles
+  local output original
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex" TMPDIR="$HOME/tmp"
+  mkdir "$TMPDIR"
+  # While codex runs for beta, someone signs in with an unsaved account.
+  printf '%s\n' '#!/bin/bash' 'cp "$HOME/incoming" "$CODEX_HOME/auth.json"' 'exit "$(cat "$HOME/code")"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  printf '{"tokens":{"account_id":"acct_new","access_token":"n","refresh_token":"rt_new"}}' > "$HOME/incoming"
+  echo 0 > "$HOME/code"
+  for original in alpha none; do
+    if [[ "$original" == none ]]; then rm "$CODEX_HOME/auth.json" "$CODEX_HOME/accounts/current_profile"; fi
+    ! output=$("$cli" touch beta 2>&1) || fail "touch hid the conflict"
+    assert_contains "$output" "a login that no profile has"
+    cmp "$HOME/incoming" "$CODEX_HOME/auth.json" || fail "touch erased a new login (live before: $original)"
+    grep -q rt_alpha "$profiles/alpha/auth.json" || fail "touch lost alpha"
+    grep -q rt_beta "$profiles/beta/auth.json" || fail "touch lost beta"
+  done
+
+  # An interrupted touch leaves no copy of a login in the temp folder.
+  cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+  printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
+  rm -rf "$TMPDIR" && mkdir "$TMPDIR"
+  printf '%s\n' '#!/bin/bash' 'kill -TERM "$PPID"; sleep 1' > "$CODEX_AUTH_CODEX_BIN"
+  ! "$cli" touch beta >/dev/null 2>&1 || fail "an interrupted touch reported success"
+  ! grep -rq 'rt_' "$TMPDIR" || fail "an interrupted touch left a login in $TMPDIR"
+)
+
+test_interrupted_home_move_can_be_finished() (
+  setup_home_profiles
+  local state
+  cp "$profiles/beta/auth.json" "$HOME/beta.good"
+  # What a kill leaves: the pointer is staged; then the file is in both places.
+  for state in staged linked; do
+    rm -rf "$homes/beta" "$profiles/beta/auth.json"
+    cp "$HOME/beta.good" "$profiles/beta/auth.json"
+    mkdir -p "$homes/beta"
+    ln -s "$homes/beta/auth.json" "$profiles/beta/auth.json.homing"
+    if [[ "$state" == linked ]]; then ln "$profiles/beta/auth.json" "$homes/beta/auth.json"; fi
+    "$cli" home beta >/dev/null 2>&1 || fail "could not finish a move interrupted when $state"
+    [[ -L "$profiles/beta/auth.json" && ! -e "$profiles/beta/auth.json.homing" ]] || fail "the move is still half done ($state)"
+    cmp "$HOME/beta.good" "$homes/beta/auth.json" || fail "the resumed move changed the login"
+  done
+)
+
 main() {
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
@@ -3675,6 +3853,12 @@ main() {
   test_agents_md_captures_repo_workflow
   test_completion_lists_update_command
   test_installer_uses_the_named_source_from_a_checkout
+  test_logins_are_written_private_and_whole
+  test_add_never_loses_or_replaces_another_login
+  test_failed_save_during_add_restores_the_previous_login
+  test_remove_only_deletes_saved_profiles
+  test_touch_keeps_a_login_made_meanwhile
+  test_interrupted_home_move_can_be_finished
 }
 
 main "$@"

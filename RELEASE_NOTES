@@ -7,3 +7,4 @@
 0.14.0	Check the USAGE column in 'codex-auth list' for live results or cached data after a failed lookup. Preview a separate home with 'codex-auth home <name> --dry-run' and use 'codex-auth env <name>' instead of switch after moving.
 0.15.0	To log in when the browser runs on another machine, use 'codex-auth add <name> --paste-callback' and paste the localhost URL the browser lands on.
 0.15.2	Cron jobs keep the command line they were created with; to pick up the PATH, '%' and relative-path fixes, delete and re-add yours with 'codex-auth cron delete' and 'codex-auth cron setup'. If you installed completions with --completion-dir, re-run the installer with that option once so later updates include them.
+0.15.3	'codex-auth add <name>' no longer replaces a saved profile when you sign in with a different account. To reuse a name for another account, run 'codex-auth remove <name>' first.
