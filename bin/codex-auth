@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.15.0"
+APP_VERSION="0.15.1"
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 AUTH_FILE="$CODEX_HOME/auth.json"
@@ -2702,7 +2702,7 @@ PY2
 }
 
 run_login_paste_callback() {
-  local url local_url port tries=0 status=0
+  local url local_url port tries=0 status=0 curl_status
   # BROWSER=true: no browser on this machine; codex still prints the URL.
   BROWSER=true "$CODEX_AUTH_CODEX_BIN" login 9>&- &
   ADD_LOGIN_PID=$!
@@ -2725,9 +2725,12 @@ run_login_paste_callback() {
     fi
     # Same host name as the browser would send; the server listens on IPv4 loopback.
     # --retry-connrefused: a slow machine may not have the server up yet.
-    if curl -fsS --max-time 30 --retry 5 --retry-connrefused --retry-delay 1 --resolve "localhost:$port:127.0.0.1" -o /dev/null "$local_url" 2>/dev/null; then
-      break
-    fi
+    # -L: codex answers the callback with a redirect to its own /success page and
+    # exits only once that page is fetched (SP-4026). A hosted https page is not
+    # fetched: curl exits 1 there, and codex has already finished by then.
+    curl_status=0
+    curl -fsSL --proto-redir =http --max-time 30 --retry 5 --retry-connrefused --retry-delay 1 --resolve "localhost:$port:127.0.0.1" -o /dev/null "$local_url" 2>/dev/null || curl_status=$?
+    (( curl_status > 1 )) || break
     kill -0 "$ADD_LOGIN_PID" 2>/dev/null || break
     note "The login server did not accept the URL (an old or reused link?); sign in again and paste the new URL"
   done

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.0"
+EXPECTED_VERSION="0.15.1"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -2236,12 +2236,12 @@ SCRIPT
   assert_contains "$(cat "$home_dir/accounts/profiles/devprof/auth.json")" "rt_dev"
 }
 
-test_add_paste_callback_forwards_the_url() {
-  local home_dir stub_dir output port
-  home_dir=$(mktemp -d)
-  stub_dir=$(mktemp -d)
-  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-  cat > "$stub_dir/codex" <<'SCRIPT'
+# Stands in for `codex login`. Like the real server (codex-rs/login/src/server.rs)
+# it answers the callback with a redirect: to its own /success page, and it exits
+# only when that is fetched, or to a hosted https page, and it exits at once.
+# Gives up after 15 s, so a callback that is not followed fails instead of hanging.
+write_paste_login_stub() {
+  cat > "$1/codex" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "login" && "${2:-}" == "status" ]]; then
@@ -2250,27 +2250,90 @@ fi
 [[ "${BROWSER:-}" == "true" ]] || { echo "BROWSER not neutralised" >&2; exit 1; }
 echo "Navigate to https://auth.example/oauth/authorize?redirect_uri=http://localhost:$CODEX_STUB_PORT/auth/callback"
 exec python3 - <<'PY'
-import os, http.server, urllib.parse
+import os, sys, time, http.server, urllib.parse
+port = int(os.environ['CODEX_STUB_PORT'])
+hosted = os.environ.get('CODEX_STUB_HOSTED')
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        ok = q.get('code') == ['c0de'] and q.get('state') == ['st4te']
-        self.send_response(200 if ok else 400); self.end_headers()
-        if ok:
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == '/success':
+            self.send_response(200); self.end_headers(); self.server.done = True
+        elif q.get('code') == [os.environ.get('CODEX_STUB_CODE', 'c0de')] and q.get('state') == ['st4te']:
             open(os.environ['CODEX_HOME'] + '/auth.json', 'w').write('{"tokens":{"access_token":"token_p","refresh_token":"rt_paste","account_id":"acct_p"}}')
+            self.send_response(302)
+            self.send_header('Location', 'https://127.0.0.1:9/hosted' if hosted else f'http://localhost:{port}/success?id_token=x')
+            self.end_headers()
+            self.server.done = bool(hosted)
+        else:
+            self.send_response(400); self.end_headers()
     def log_message(self, *a): pass
-http.server.HTTPServer(('127.0.0.1', int(os.environ['CODEX_STUB_PORT'])), H).handle_request()
+s = http.server.HTTPServer(('127.0.0.1', port), H)
+s.done, s.timeout, end = False, 1, time.time() + 15
+while not s.done:
+    if time.time() > end:
+        sys.exit('stub login: nobody opened the success page')
+    s.handle_request()
 PY
 SCRIPT
-  chmod +x "$stub_dir/codex"
+  chmod +x "$1/codex"
+}
 
-  output=$(printf '%s\n' "not a url" "http://localhost:$port/auth/callback?code=c0de&state=st4te&scope=openid" \
-    | PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" CODEX_STUB_PORT="$port" NO_COLOR=1 \
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+}
+
+test_add_paste_callback_forwards_the_url() {
+  local home_dir stub_dir output port hosted
+  stub_dir=$(mktemp -d)
+  write_paste_login_stub "$stub_dir"
+  for hosted in "" 1; do
+    home_dir=$(mktemp -d)
+    port=$(free_port)
+    output=$(printf '%s\n' "not a url" "http://localhost:$port/auth/callback?code=c0de&state=st4te&scope=openid" \
+      | PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" CODEX_STUB_PORT="$port" CODEX_STUB_HOSTED="$hosted" NO_COLOR=1 \
+      CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/unreachable" \
+      bash "$ROOT_DIR/bin/codex-auth" add pasteprof --paste-callback 2>&1)
+
+    assert_contains "$output" "paste the callback URL"
+    assert_contains "$output" "not a localhost /auth/callback URL"
+    assert_not_contains "$output" "did not accept"
+    assert_contains "$output" "Saved profile 'pasteprof'"
+    assert_contains "$(cat "$home_dir/accounts/profiles/pasteprof/auth.json")" "rt_paste"
+  done
+}
+
+# SP-4026: at a real terminal, with a URL as long as a real one.
+test_add_paste_callback_from_a_terminal() {
+  local home_dir stub_dir output port code
+  home_dir=$(mktemp -d)
+  stub_dir=$(mktemp -d)
+  write_paste_login_stub "$stub_dir"
+  port=$(free_port)
+  code=$(printf 'c%.0s' {1..700})
+  output=$(PATH="$stub_dir:$PATH" CODEX_HOME="$home_dir" CODEX_STUB_PORT="$port" CODEX_STUB_CODE="$code" NO_COLOR=1 \
     CODEX_AUTH_USAGE_URL="http://127.0.0.1:9/unreachable" \
-    bash "$ROOT_DIR/bin/codex-auth" add pasteprof --paste-callback 2>&1)
-
-  assert_contains "$output" "paste the callback URL"
-  assert_contains "$output" "not a localhost /auth/callback URL"
+    python3 - "$ROOT_DIR/bin/codex-auth" "http://127.0.0.1:$port/auth/callback?code=$code&scope=openid&state=st4te" <<'PY'
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp('bash', ['bash', sys.argv[1], 'add', 'pasteprof', '--paste-callback'])
+out, sent = b'', False
+while True:
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+    if not sent and b'Callback URL: ' in out:
+        os.write(fd, sys.argv[2].encode() + b'\r')
+        sent = True
+os.waitpid(pid, 0)
+print(out.decode(errors='replace'))
+PY
+)
   assert_contains "$output" "Saved profile 'pasteprof'"
   assert_contains "$(cat "$home_dir/accounts/profiles/pasteprof/auth.json")" "rt_paste"
 }
@@ -3396,6 +3459,7 @@ main() {
   test_cron_run_preserves_rotation_error_across_usage_refresh
   test_add_device_auth_passes_flag_to_codex_login
   test_add_paste_callback_forwards_the_url
+  test_add_paste_callback_from_a_terminal
   test_refresh_names_a_profile_without_auth_json
   test_add_failure_suggests_device_auth
   test_add_stashes_live_auth_before_codex_login
