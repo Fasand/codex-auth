@@ -3784,6 +3784,20 @@ test_refresh_token_is_sent_only_once() (
   ! CODEX_AUTH_TOKEN_URL="$(cat "$HOME/port.refused")" "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "no connection reported success"
   "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "a failed connection blocked the token"
   grep -q rotated_rt_beta "$profiles/beta/auth.json" || fail "beta did not rotate"
+  # The connection opens but never gets as far as a request (no TLS here).
+  set_refresh_token beta rt_tls
+  : > "$MOCK_REQUEST_LOG"
+  ! output=$(CODEX_AUTH_TOKEN_URL="https${CODEX_AUTH_TOKEN_URL#http}" "$cli" refresh-tokens --force beta 2>&1) || fail "a failed handshake reported success"
+  assert_contains "$output" "nothing sent"
+  ! grep -q '^POST' "$MOCK_REQUEST_LOG" || fail "the test reached the token endpoint"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "a connection that sent nothing blocked the token"
+
+  # Codex renewed the live login since the last switch: touch must check that one.
+  set_refresh_token alpha rt_saved
+  sed 's/rt_saved/rt_503/' "$profiles/alpha/auth.json" > "$CODEX_HOME/auth.json"
+  ! "$cli" refresh-tokens --force alpha >/dev/null 2>&1 || fail "503 reported success"
+  ! "$cli" touch alpha >/dev/null 2>&1 || fail "touch used a live token that may be spent"
+  [[ ! -e "$HOME/started" ]] || fail "touch started Codex with a live token that may be spent"
 )
 
 test_refresh_installs_only_its_own_login() (
