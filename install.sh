@@ -258,7 +258,7 @@ install_packages() {
 prefix="${PREFIX:-$HOME/.local}"
 bin_dir=""
 completion_dir=""
-from_base="${CODEX_AUTH_INSTALL_FROM:-$DEFAULT_FROM_BASE}"
+from_base="${CODEX_AUTH_INSTALL_FROM:-}"
 skip_completions=0
 check_deps_only=0
 install_deps=0
@@ -316,9 +316,11 @@ bin_dir=${bin_dir:-$prefix/bin}
 completion_dir=${completion_dir:-$prefix/share/bash-completion/completions}
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 local_root=""
-if [[ -f "$script_dir/bin/codex-auth" && -f "$script_dir/completions/codex-auth.bash" ]]; then
+# A source the user named wins over the checkout this script sits in.
+if [[ -z "$from_base" && -f "$script_dir/bin/codex-auth" && -f "$script_dir/completions/codex-auth.bash" ]]; then
   local_root=$script_dir
 fi
+from_base=${from_base:-$DEFAULT_FROM_BASE}
 remote_mode=1
 if [[ -n "$local_root" ]]; then
   remote_mode=0
