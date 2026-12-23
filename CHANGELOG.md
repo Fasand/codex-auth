@@ -2,6 +2,12 @@
 
 Newest releases go at the top.
 
+## 0.15.5 - 2026-12-23
+
+- Error messages no longer repeat what the server said, because that text can contain a token. They name the kind of error instead, and so do the log and the saved usage file.
+- One odd value in the usage data no longer breaks the whole `list` table, and one malformed session record no longer stops `stats`.
+- A session file that could not be read is tried again next time. Before, `stats` remembered it as empty.
+
 ## 0.15.4 - 2026-12-23
 
 - A refresh token is sent only once. If the server may have used it (a dropped connection, a server error, half a reply), `refresh-tokens` and `touch` refuse to send it again and keep the reply privately beside the profile. A refusal that did not use the token, such as a rate limit, can be tried again. `home` does not move a login whose token may be spent.
