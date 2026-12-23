@@ -2930,7 +2930,9 @@ add_profile() {
   saved_auth=$(profile_auth_path "$profile_name")
   saved_meta=$(profile_meta_path "$profile_name")
   if auth_is_usable "$saved_auth"; then
-    [[ -f "$saved_meta" ]] || write_meta_file "$profile_name" "$saved_auth" "$saved_meta" || true
+    # Older versions could leave a missing, torn or outdated meta.json.
+    live_auth_matches_profile "$saved_auth" "$saved_meta" snapshot \
+      || write_meta_file "$profile_name" "$saved_auth" "$saved_meta" || true
     live_auth_matches_profile "$AUTH_FILE" "$saved_meta" snapshot \
       || die "You signed in with a different account than '$profile_name'; '$profile_name' unchanged. To reuse the name, first run: codex-auth remove $profile_name"
   fi

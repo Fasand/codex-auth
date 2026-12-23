@@ -3629,6 +3629,11 @@ test_add_never_loses_or_replaces_another_login() (
   sed 's/rt_beta/rt_repaired/' "$HOME/beta.good/auth.json" > "$HOME/incoming"
   "$cli" add beta >/dev/null 2>&1 || fail "add could not repair a damaged profile"
   cmp "$HOME/incoming" "$profiles/beta/auth.json" || fail "add did not repair beta"
+  for output in '' '{"profileN' '{"accountId":"acct_alpha","email":"alpha@example.com"}'; do
+    printf '%s' "$output" > "$profiles/beta/meta.json"
+    "$cli" add beta >/dev/null 2>&1 || fail "add refused the right account because of a damaged meta.json: $output"
+    grep -q acct_beta "$profiles/beta/meta.json" || fail "add did not repair meta.json"
+  done
 
   # The live login belongs to no profile: keep it and say where.
   printf '{"tokens":{"account_id":"acct_loose","access_token":"l","refresh_token":"rt_loose"}}' > "$live"
