@@ -2,6 +2,10 @@
 
 Newest releases go at the top.
 
+## 0.15.6 - 2026-12-23
+
+- The limit columns of `list` and `refresh` now say what the number means: `5h LEFT` and `WEEK LEFT` instead of `LIMIT` and `LIMIT 2`. A column with different windows says `LEFT`, and each cell names its window as before. The profile picker says `LEFT` too.
+
 ## 0.15.0 - 2026-12-14
 
 - `codex-auth add <name> --paste-callback` signs in with the browser on any machine (over Tailscale, from a phone) when device-code login is not available. Open the printed sign-in URL there; the browser ends on an error page at `http://localhost:1455/auth/callback?code=...`; paste that URL back and codex-auth forwards it to the login server on this machine. It accepts only a localhost callback URL with a code and state.

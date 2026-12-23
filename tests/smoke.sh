@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.0"
+EXPECTED_VERSION="0.15.6"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -602,7 +602,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-14"
+  assert_contains "$changelog" "## $EXPECTED_VERSION - 2026-12-23"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -3304,6 +3304,25 @@ JSON
   assert_not_contains "$output" 'gpt-5.3-codex → gpt-5.4'
 }
 
+test_limit_headers_say_what_is_left() (
+  setup_home_profiles
+  local output five='"five_hour_remaining_percent":97,"primary_window_seconds"' week='"weekly_remaining_percent":61,"secondary_window_seconds"'
+  headers() { "$cli" list 2>/dev/null | grep PROFILE | tr -s ' '; }
+  printf '{"derived":{%s:18000,%s:604800}}' "$five" "$week" | tee "$profiles/alpha/usage.json" > "$profiles/beta/usage.json"
+  assert_contains "$(headers)" "| 5h LEFT RESET | WEEK LEFT RESET |"
+  # A plan with one weekly window reports it in the first column.
+  printf '{"derived":{%s:604800}}' "$five" | tee "$profiles/alpha/usage.json" > "$profiles/beta/usage.json"
+  assert_contains "$(headers)" "| WEEK LEFT RESET | LEFT RESET |"
+  # Different windows in one column: the cells name them.
+  printf '{"derived":{%s:18000,%s:604800}}' "$five" "$week" > "$profiles/beta/usage.json"
+  assert_contains "$(headers)" "| LEFT RESET | WEEK LEFT RESET |"
+  output=$("$cli" list 2>/dev/null)
+  assert_contains "$output" "weekly 97%"
+  assert_contains "$output" "5h 97%"
+  assert_not_contains "$output" "LIMIT"
+  ! grep -n 'LIMIT 2' "$cli" || fail "a header still says LIMIT"
+)
+
 main() {
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
@@ -3417,6 +3436,7 @@ main() {
   test_changelog_tracks_the_current_release_newest_first
   test_agents_md_captures_repo_workflow
   test_completion_lists_update_command
+  test_limit_headers_say_what_is_left
 }
 
 main "$@"
