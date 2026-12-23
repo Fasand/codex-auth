@@ -2,6 +2,16 @@
 
 Newest releases go at the top.
 
+## 0.15.4 - 2026-12-23
+
+- A refresh token is sent only once. If the server may have used it (a dropped connection, a server error, half a reply), `refresh-tokens` and `touch` refuse to send it again and keep the reply privately beside the profile. A refusal that did not use the token, such as a rate limit, can be tried again.
+- New tokens are installed only if they belong to the same user and workspace. A login that does not say who it belongs to is no longer saved over a profile of a known user.
+- `refresh-tokens` sends the newer of the saved and the live login, compares times across time zones, and does not log you in again if you logged out meanwhile.
+- `refresh-tokens` leaves a login that is about to expire to a running Codex that uses it. `--force` refreshes anyway.
+- In a batch, a profile without a login, a damaged one, or two profiles that hold the same login no longer stop the others. An API key as the default login no longer blocks saved profiles.
+- A refresh that could not be saved is reported, with the place where the new login is. An earlier failure stays visible until the login is really renewed.
+- `reset` spends a credit only of the login whose limits it showed.
+
 ## 0.15.3 - 2026-12-23
 
 - Logins are written in one step, readable only by you, and the profile folder is closed to other users. A failed or interrupted `save`, `switch` or `touch` no longer leaves a half-written login behind.
