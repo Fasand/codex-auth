@@ -21,7 +21,7 @@ Newest releases go at the top.
 
 ## 0.15.4 - 2026-12-23
 
-- A refresh token is sent only once. If the server may have used it (a dropped connection, a server error, half a reply), `refresh-tokens` and `touch` refuse to send it again and keep the reply privately beside the profile. A refusal that did not use the token, such as a rate limit, can be tried again.
+- A refresh token is sent only once. If the server may have used it (a dropped connection, a server error, half a reply), `refresh-tokens` and `touch` refuse to send it again and keep the reply privately beside the profile. A refusal that did not use the token, such as a rate limit, can be tried again. `home` does not move a login whose token may be spent.
 - New tokens are installed only if they belong to the same user and workspace. A login that does not say who it belongs to is no longer saved over a profile of a known user.
 - `refresh-tokens` sends the newer of the saved and the live login, compares times across time zones, and does not log you in again if you logged out meanwhile.
 - `refresh-tokens` leaves a login that is about to expire to a running Codex that uses it. `--force` refreshes anyway.
