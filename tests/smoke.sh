@@ -402,6 +402,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif token == "pick_spent":
             body["rate_limit"]["primary_window"]["used_percent"] = 0
             body["rate_limit"]["secondary_window"]["used_percent"] = 100
+        if os.environ.get("MOCK_USED_PERCENT"):
+            body["rate_limit"]["primary_window"]["used_percent"] = json.loads(os.environ["MOCK_USED_PERCENT"])
         payload = json.dumps(body).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -418,7 +420,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with open(log, "a", encoding="utf-8") as fh:
                     fh.write(raw + "\n")
             Handler.consumed = True
-            payload = json.dumps({"code": "reset", "credit": {"id": "x"}, "windows_reset": 2}).encode("utf-8")
+            payload = json.dumps({"code": os.environ.get("MOCK_CONSUME_CODE", "reset"), "credit": {"id": "x"}, "windows_reset": 2}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -3997,6 +3999,15 @@ PY
   assert_not_contains "$output" "secret-part"
   assert_not_contains "$(cat "$profiles/beta/usage.json")" "secret-part"
   assert_contains "$output" "unreadable reply"
+
+  # reset: a reply code that is no plain word is not shown.
+  kill "$server_pid" && rm "$HOME/port"
+  export MOCK_CONSUME_CODE="rt_SECRET 1"
+  start_home_mock
+  export CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits"
+  ! output=$("$cli" reset alpha --yes 2>&1) || fail "reset accepted an unknown reply"
+  assert_contains "$output" "Unexpected reset outcome"
+  assert_not_contains "$output" "SECRET"
 )
 
 test_odd_usage_values_do_not_break_the_table() (
@@ -4012,6 +4023,15 @@ test_odd_usage_values_do_not_break_the_table() (
     assert_contains "$output" "beta@example.com"
     assert_not_contains "$output" "Traceback"
   done
+  # The same in a live reply: the other window is still stored.
+  for bad in 1e999 '"many"' '[1]'; do
+    export MOCK_USED_PERCENT="$bad"
+    start_home_mock
+    output=$("$cli" refresh beta 2>&1) || fail "one odd value cost the whole reply ($bad): $output"
+    assert_contains "$output" "61%"
+    ! grep -Eq 'Infinity|NaN' "$profiles/beta/usage.json" || fail "stored a value that is no JSON"
+    kill "$server_pid" && rm "$HOME/port"
+  done
 )
 
 test_stats_skip_malformed_records_and_failed_reads() (
@@ -4023,11 +4043,13 @@ test_stats_skip_malformed_records_and_failed_reads() (
   {
     printf '%s\n' '[]' '7' '{"type":"turn_context","payload":{"model":5}}'
     sed 's/2026-06-01T10:00:00Z/yesterday/' <<< "$good"
+    sed 's/2026-06-01T10:00:00Z/0001-01-01T00:00:00Z/' <<< "$good"
     sed 's/"input_tokens":1000/"input_tokens":"lots"/' <<< "$good"
     sed 's/"last_token_usage":{.*}}}}/"last_token_usage":[1]}}}/' <<< "$good"
     printf '%s\n' "$good"
   } > "$day/rollout-a.jsonl"
-  output=$("$cli" stats --utc 2>&1) || fail "one malformed record stopped the statistics: $output"
+  # West of UTC, the first instant of year 1 has no local date.
+  output=$(TZ=America/New_York "$cli" stats 2>&1) || fail "one malformed record stopped the statistics: $output"
   grep -Eq '1[.,]?2' <<< "$output" || fail "the good record is missing: $output"
   python3 -I -S - "$HOME/stats.json" <<'PY'
 import json, sys

@@ -769,7 +769,7 @@ if not access_token or not account_id:
 def number(value):
     try:
         parsed = float(value)
-        return int(parsed) if parsed.is_integer() else parsed if parsed == parsed else None
+        return None if parsed - parsed != 0 else int(parsed) if parsed.is_integer() else parsed  # no inf or nan
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -1054,7 +1054,7 @@ def as_dict(value):
 def number(value):
     try:
         parsed = float(value)
-        return int(parsed) if parsed.is_integer() else parsed if parsed == parsed else None
+        return None if parsed - parsed != 0 else int(parsed) if parsed.is_integer() else parsed  # no inf or nan
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -1902,6 +1902,7 @@ def raw_event_to_runtime(raw):
         ts = parse_dt(raw.get('timestamp'))
         if ts is None:
             return None
+        local_date = ts.astimezone(local_tz).date().isoformat()  # can be out of range
         input_tokens = int(raw.get('input_tokens') or 0)
         cached_input_tokens = int(raw.get('cached_input_tokens') or 0)
         output_tokens = int(raw.get('output_tokens') or 0)
@@ -1912,7 +1913,7 @@ def raw_event_to_runtime(raw):
         return None
     return {
         'timestamp': ts,
-        'local_date': ts.astimezone(local_tz).date().isoformat(),
+        'local_date': local_date,
         'session_id': str(raw.get('session_id') or ''),
         'model': normalize_model(raw.get('model')),
         'input_tokens': input_tokens,
@@ -1950,6 +1951,7 @@ def parse_events_from_path(path):
                 ts = parse_dt(obj.get('timestamp'))
                 if ts is None:
                     continue
+                ts.astimezone(local_tz)  # raises when out of range in local time
                 input_tokens = int(usage.get('input_tokens') or 0)
                 cached_input_tokens = int(usage.get('cached_input_tokens') or 0)
                 output_tokens = int(usage.get('output_tokens') or 0)
@@ -3057,6 +3059,7 @@ PY
     fi
   fi
   auth_python "$profile_name" "$auth_path" "$expected" "$scope" "${CODEX_AUTH_RESET_CREDITS_URL:-$DEFAULT_RESET_CREDITS_URL}" "$APP_VERSION" <<'PY'
+import re
 import urllib.error
 import urllib.request
 import uuid
@@ -3101,7 +3104,9 @@ except urllib.error.HTTPError as exc:
     raise SystemExit(f"codex-auth: reset for '{name}' failed: HTTP {exc.code}; run 'codex-auth refresh {name}' to check before trying again")
 except Exception as exc:
     raise SystemExit(f"codex-auth: reset for '{name}' outcome unknown ({exc.__class__.__name__}); run 'codex-auth refresh {name}' to check before trying again")
-code = result.get('code')
+code = result.get('code') if isinstance(result, dict) else None
+if not isinstance(code, str) or not re.fullmatch('[a-z_]{1,40}', code):
+    code = 'unreadable reply'  # never repeat the server's text
 expires = f", credit expiring {credits[0].get('expires_at')}" if credits else ''
 messages = {
     'reset': f"Redeemed 1 reset credit for '{name}': {result.get('windows_reset', 0)} window(s) reset{expires}",
