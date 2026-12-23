@@ -3858,6 +3858,20 @@ test_refresh_token_is_sent_only_once() (
   [[ ! -e "$HOME/started" ]] || fail "touch started Codex with a live token that may be spent"
 )
 
+test_home_keeps_a_spent_token_blocked() (
+  setup_home_profiles
+  local output
+  export MOCK_REQUEST_LOG="$HOME/requests" MOCK_ROTATED_ID="$beta_id"
+  start_home_mock
+  # The server may have used this token, so a move must not make it usable again.
+  set_refresh_token beta rt_503
+  ! "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "503 reported success"
+  output=$("$cli" home beta 2>&1) || assert_contains "$output" "already spent or pending"
+  ! "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "a second refresh reported success"
+  [[ "$(grep -c '^POST' "$MOCK_REQUEST_LOG")" == 1 ]] || fail "home let the same refresh token be sent twice"
+  ! "$cli" env beta >/dev/null 2>&1 || fail "env hands Codex a token that may be spent"
+)
+
 test_refresh_installs_only_its_own_login() (
   setup_home_profiles
   local output profile
@@ -4167,6 +4181,7 @@ main() {
   test_interrupted_home_move_can_be_finished
   test_refresh_token_is_sent_only_once
   test_stopping_a_refresh_never_costs_the_login
+  test_home_keeps_a_spent_token_blocked
   test_refresh_installs_only_its_own_login
   test_refresh_sends_the_newer_chain_and_respects_a_logout
   test_refresh_batch_isolates_broken_and_duplicate_profiles
