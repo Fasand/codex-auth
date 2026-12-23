@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.15.5"
+APP_VERSION="0.15.6"
 # install.sh records the completion directory here, so update can reuse it.
 INSTALLED_COMPLETION_DIR=""
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
@@ -1563,7 +1563,8 @@ issue_rows = [row for row in rows if row.get('issue')]
 display_rows = healthy_rows + issue_rows
 
 # Window durations vary per plan, so the label travels in the cell
-# ('weekly 97%', '30d 0%') under a generic LIMIT header.
+# ('weekly 97%', '30d 0%'). The header names the window only when the whole
+# column shares it.
 for row in display_rows:
     for value_key, label_key, cell_key in (
         ('five_hour', 'five_hour_label', 'five_hour_cell'),
@@ -1573,7 +1574,15 @@ for row in display_rows:
         row[cell_key] = f"{row.get(label_key) or ''} {value}".strip() if value else ''
 
 profile_plain_cells = [("* " if row.get('active') else "  ") + (row.get('profile') or '') for row in display_rows]
-headers = ['PROFILE', 'EMAIL', 'PLAN', 'LIMIT', 'RESET', 'LIMIT 2', 'RESET', 'RESETS LEFT', 'CHECKED', 'USAGE', 'HOME']
+
+
+def left_header(value_key, label_key):
+    labels = {row.get(label_key) for row in display_rows if row.get(value_key)}
+    label = labels.pop() if len(labels) == 1 else ''
+    return f"{'WEEK' if label == 'weekly' else label or ''} LEFT".strip()
+
+
+headers = ['PROFILE', 'EMAIL', 'PLAN', left_header('five_hour', 'five_hour_label'), 'RESET', left_header('weekly', 'weekly_label'), 'RESET', 'RESETS LEFT', 'CHECKED', 'USAGE', 'HOME']
 columns = [
     profile_plain_cells,
     [row.get('email') or '' for row in display_rows],
@@ -2619,7 +2628,7 @@ choose_profile_interactive() {
   local action=${2:-switch}
   local entries_file use_fzf=0 name
   entries_file=$(mktemp)
-  printf $'PROFILE\t  PROFILE                   EMAIL                             LIMIT     LIMIT 2\n' > "$entries_file"
+  printf $'PROFILE\t  PROFILE                   EMAIL                             LEFT      LEFT\n' > "$entries_file"
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     if [[ "$action" == switch ]] && is_homed "$name"; then continue; fi

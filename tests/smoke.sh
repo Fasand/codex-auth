@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.5"
+EXPECTED_VERSION="0.15.6"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -4134,6 +4134,25 @@ PY
   ! grep -q rollout-b "$HOME/stats.json" || fail "cached a failed read as an empty session"
 )
 
+test_limit_headers_say_what_is_left() (
+  setup_home_profiles
+  local output five='"five_hour_remaining_percent":97,"primary_window_seconds"' week='"weekly_remaining_percent":61,"secondary_window_seconds"'
+  headers() { "$cli" list 2>/dev/null | grep PROFILE | tr -s ' '; }
+  printf '{"derived":{%s:18000,%s:604800}}' "$five" "$week" | tee "$profiles/alpha/usage.json" > "$profiles/beta/usage.json"
+  assert_contains "$(headers)" "| 5h LEFT RESET | WEEK LEFT RESET |"
+  # A plan with one weekly window reports it in the first column.
+  printf '{"derived":{%s:604800}}' "$five" | tee "$profiles/alpha/usage.json" > "$profiles/beta/usage.json"
+  assert_contains "$(headers)" "| WEEK LEFT RESET | LEFT RESET |"
+  # Different windows in one column: the cells name them.
+  printf '{"derived":{%s:18000,%s:604800}}' "$five" "$week" > "$profiles/beta/usage.json"
+  assert_contains "$(headers)" "| LEFT RESET | WEEK LEFT RESET |"
+  output=$("$cli" list 2>/dev/null)
+  assert_contains "$output" "weekly 97%"
+  assert_contains "$output" "5h 97%"
+  assert_not_contains "$output" "LIMIT"
+  ! grep -n 'LIMIT 2' "$cli" || fail "a header still says LIMIT"
+)
+
 main() {
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
@@ -4278,6 +4297,7 @@ main() {
   test_errors_never_repeat_a_token
   test_odd_usage_values_do_not_break_the_table
   test_stats_skip_malformed_records_and_failed_reads
+  test_limit_headers_say_what_is_left
 }
 
 main "$@"
