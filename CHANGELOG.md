@@ -2,6 +2,10 @@
 
 Newest releases go at the top.
 
+## 0.15.6 - 2026-12-23
+
+- The limit columns of `list` and `refresh` now say what the number means: `5h LEFT` and `WEEK LEFT` instead of `LIMIT` and `LIMIT 2`. A column with different windows says `LEFT`, and each cell names its window as before. The profile picker says `LEFT` too.
+
 ## 0.15.5 - 2026-12-23
 
 - Error messages no longer repeat what the server said, because that text can contain a token. They name the kind of error instead, and so do the log and the saved usage file.
