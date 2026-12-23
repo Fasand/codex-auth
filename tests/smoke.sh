@@ -4151,6 +4151,7 @@ test_logins_are_not_sent_to_another_server() (
 import http.server
 import json
 import os
+import socketserver
 import sys
 import threading
 
@@ -4161,7 +4162,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open(os.environ['MOCK_LOG'], 'a') as log:
             print(name, self.path, self.headers.get('Authorization'), self.headers.get('ChatGPT-Account-Id'), file=log)
         if name == 'first' and self.path != '/here' and self.path != '/reset-credits':
-            port = first.server_port if self.path == '/stay' else second.server_port
+            port = (first if self.path == '/stay' else second).server_address[1]
             self.send_response(302)
             self.send_header('Location', f'http://127.0.0.1:{port}/here')
             self.end_headers()
@@ -4178,10 +4179,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     do_POST = do_GET
 
-first, second = (http.server.HTTPServer(('127.0.0.1', 0), Handler) for _ in range(2))
+# Not HTTPServer: it looks up its own name at start, which can take seconds on macOS.
+first, second = (socketserver.TCPServer(('127.0.0.1', 0), Handler) for _ in range(2))
 threading.Thread(target=second.serve_forever, daemon=True).start()
 with open(sys.argv[1] + '.tmp', 'w') as fh:
-    fh.write(str(first.server_port))
+    fh.write(str(first.server_address[1]))
 os.replace(sys.argv[1] + '.tmp', sys.argv[1])
 first.serve_forever()
 PY
