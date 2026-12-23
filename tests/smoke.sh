@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.3"
+EXPECTED_VERSION="0.15.4"
 
 # Keep the daily update check inert for every test; update-check tests
 # re-enable it explicitly with CODEX_AUTH_NO_UPDATE_CHECK=0.
@@ -366,6 +366,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if unused and os.environ.get("MOCK_SWAP_HOME"):
             fixture = os.path.dirname(port_file)
             os.replace(f"{fixture}/swap", f"{fixture}/.codex-homes/beta/auth.json")
+        source, _, target = os.environ.get("MOCK_GET_SWAP", "").partition(":")
+        if target and os.path.exists(source):
+            os.replace(source, target)
         if os.environ.get("MOCK_SWAP_DEFAULT"):
             os.replace(os.environ["MOCK_SWAP_DEFAULT"], os.path.join(os.environ["CODEX_HOME"], "auth.json"))
         # MOCK_RESET_LAG=n: the n-th usage read after a consume shows the
@@ -431,6 +434,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             body = {}
         refresh_token = str(body.get("refresh_token") or "")
+        # "from:to" replaces a file while the grant is in flight, ":to" deletes it.
+        source, _, target = os.environ.get("MOCK_POST_SWAP", "").partition(":")
+        if target and os.path.exists(source or target):
+            os.replace(source, target) if source else os.unlink(target)
+        if refresh_token in ("rt_429", "rt_503"):
+            self.send_response(int(refresh_token[3:]))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if refresh_token == "rt_redirect":
             self.send_response(302)
             self.send_header("Location", refused_url)
@@ -837,42 +849,22 @@ SCRIPT
   assert_contains "$(cat "$home_dir/accounts/profiles/beta/auth.json")" "refreshed_acct_beta"
 }
 
-test_refresh_tokens_does_not_save_another_account_switched_in_mid_refresh() {
-  # SP-2629: a `switch beta` between the refresh and the sync back must not
-  # land beta's credentials in alpha's snapshot. A cp wrapper swaps beta in
-  # right before codex-auth copies the live file, which is that window.
-  local home_dir port_file server_pid output stub_dir status=0
-  home_dir=$(mktemp -d)
-  stub_dir=$(mktemp -d)
-  port_file=$(mktemp -u)
-  server_pid=$(start_mock_usage_server "$port_file")
-  trap 'kill "${server_pid:-}" 2>/dev/null || true' RETURN
-  wait_for_file "$port_file" || fail "mock usage server did not start"
-  create_profile_fixture "$home_dir" "alpha" "alpha@example.com" "acct_alpha" "token_alpha"
-  create_profile_fixture "$home_dir" "beta" "beta@example.com" "acct_beta" "token_beta"
-  cp "$home_dir/accounts/profiles/alpha/auth.json" "$home_dir/auth.json"
-  printf 'alpha\n' > "$home_dir/accounts/current_profile"
-  cat > "$stub_dir/cp" <<'SCRIPT'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "$CODEX_HOME/auth.json" && ! -e "$SWAP_DONE" ]]; then
-  : > "$SWAP_DONE"
-  /bin/cp "$SWAP_FROM" "$CODEX_HOME/auth.json"
-fi
-exec /bin/cp "$@"
-SCRIPT
-  chmod +x "$stub_dir/cp"
-
-  output=$(PATH="$stub_dir:$PATH" SWAP_FROM="$home_dir/accounts/profiles/beta/auth.json" SWAP_DONE="$stub_dir/swapped" \
-    CODEX_HOME="$home_dir" NO_COLOR=1 CODEX_AUTH_TOKEN_URL="http://127.0.0.1:$(cat "$port_file")/oauth/token" \
-    /bin/bash "$ROOT_DIR/bin/codex-auth" refresh-tokens --force alpha 2>&1) || status=$?
-  [[ -e "$stub_dir/swapped" ]] || fail "the cp wrapper never ran; the test did not reach the race window"
-  [[ $status -eq 0 ]] || fail "expected refresh-tokens to succeed (alpha rotated and saved): $output"
+test_refresh_tokens_does_not_save_another_account_switched_in_mid_refresh() (
+  # SP-2629: another account put live while alpha's grant is in flight must not
+  # land in alpha's snapshot, and must stay live.
+  setup_home_profiles
+  local output
+  cp "$profiles/beta/auth.json" "$HOME/swap"
+  export MOCK_POST_SWAP="$HOME/swap:$CODEX_HOME/auth.json" MOCK_ROTATED_ID="$(make_jwt alpha@example.com sub_alpha 1900000000)"
+  start_home_mock
+  output=$("$cli" refresh-tokens --force alpha 2>&1) || fail "expected alpha rotated and saved: $output"
+  [[ ! -e "$HOME/swap" ]] || fail "the test did not reach the race window"
   assert_contains "$output" "no longer 'alpha'"
-  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "acct_alpha"
-  assert_not_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "acct_beta"
-  # The rotated refresh token (the old one is spent) survives in alpha's snapshot.
-  assert_contains "$(cat "$home_dir/accounts/profiles/alpha/auth.json")" "rotated_rt_alpha"
-}
+  # The old refresh token is spent: the new one survives in alpha's snapshot.
+  assert_contains "$(cat "$profiles/alpha/auth.json")" "rotated_rt_alpha"
+  assert_not_contains "$(cat "$profiles/alpha/auth.json")" "acct_beta"
+  cmp "$profiles/beta/auth.json" "$CODEX_HOME/auth.json" || fail "the refresh overwrote another live login"
+)
 
 assert_auth_lock_free() {
   python3 -I -S - "$1/accounts/auth.lock" <<'PY' || fail "auth.lock is still held"
@@ -2217,7 +2209,7 @@ test_refresh_tokens_force_rotates_fresh_profiles() {
   local home_dir port_file server_pid output
   home_dir=$(mktemp -d)
   port_file=$(mktemp -u)
-  server_pid=$(start_mock_usage_server "$port_file")
+  server_pid=$(MOCK_ROTATED_ID=$(make_jwt fresh@example.com sub_fresh 1790000000) start_mock_usage_server "$port_file")
   trap 'kill "${server_pid:-}" 2>/dev/null || true' RETURN
   wait_for_file "$port_file" || fail "mock usage server did not start"
   create_profile_fixture_with_jwts "$home_dir" "fresh" "fresh@example.com" "acct_fresh" 1790000000 1790000000
@@ -2309,7 +2301,11 @@ test_refresh_tokens_checks_legacy_snapshot_bearer() (
   [[ $(cat "$MOCK_REQUEST_LOG") == 'POST /oauth/token' ]] || fail "expected one live rotation"
 
   create_profile_fixture "$CODEX_HOME" beta beta@example.com acct_alpha "$beta_access" "$beta_id"
-  MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS="$beta_access" "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "blocked a different workspace user"
+  # A server that answers for beta.
+  kill "$server_pid" && rm "$HOME/port"
+  export MOCK_ROTATED_ID="$beta_id" MOCK_ROTATED_ACCESS="$beta_access"
+  start_home_mock
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "blocked a different workspace user"
   grep -q rotated_rt_beta "$profiles/beta/auth.json" || fail "did not rotate the other user's snapshot"
   cmp -s "$auth" "$CODEX_HOME/auth.json" || fail "other user's refresh changed live login"
 )
@@ -2338,7 +2334,7 @@ PY
     /bin/bash "$ROOT_DIR/bin/codex-auth" refresh-tokens hollow 2>&1) || status=$?
 
   [[ $status -ne 0 ]] || fail "expected refresh-tokens to fail on an empty token response"
-  assert_contains "$output" "returned no replacement tokens"
+  assert_contains "$output" "incomplete replacement"
   after=$(cat "$home_dir/accounts/profiles/hollow/auth.json")
   [[ "$before" == "$after" ]] || fail "auth.json must be untouched when the response carries no tokens"
 }
@@ -3729,6 +3725,330 @@ test_interrupted_home_move_can_be_finished() (
   done
 )
 
+# Give a profile (and with "live" the live login too) this refresh token.
+set_refresh_token() {
+  local file
+  for file in "$profiles/$1/auth.json" ${3:+"$CODEX_HOME/auth.json"}; do
+    python3 -I -S - "$file" "$2" <<'PY'
+import json, os, sys
+auth = json.load(open(sys.argv[1]))
+auth['tokens']['refresh_token'] = sys.argv[2]
+with open(sys.argv[1] + '.new', 'w') as handle:
+    json.dump(auth, handle)
+os.replace(sys.argv[1] + '.new', sys.argv[1])
+PY
+  done
+}
+
+test_stopping_a_refresh_never_costs_the_login() (
+  setup_home_profiles
+  python3 -I -S - "$cli" "$profiles/beta/auth.json" <<'PY' || fail "stopping a refresh cost the login"
+import json, os, signal, socket, subprocess, sys, time
+from pathlib import Path
+
+cli, auth = sys.argv[1], Path(sys.argv[2])
+server = socket.create_server(('127.0.0.1', 0))
+server.settimeout(20)
+
+
+def refresh(scheme):
+    env = dict(os.environ, CODEX_AUTH_TOKEN_URL=f'{scheme}://127.0.0.1:{server.getsockname()[1]}/token')
+    proc = subprocess.Popen([cli, 'refresh-tokens', '--force', 'beta'], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    conn = server.accept()[0]
+    conn.settimeout(20)
+    return proc, conn, conn.recv(65536)
+
+
+def records():
+    return list(auth.parent.glob('auth.json.rotated.*'))
+
+
+# Stopped during the TLS handshake: nothing was sent, so nothing may stay blocked.
+proc, conn, _ = refresh('https')
+assert records(), 'no reservation before connecting'
+os.killpg(proc.pid, signal.SIGTERM)
+time.sleep(0.5)
+conn.close()
+proc.wait(20)
+assert not records(), 'a stopped connection left the login blocked'
+
+# Stopped after the token was sent: the reply is still saved.
+proc, conn, request = refresh('http')
+while b'refresh_token' not in request:
+    request += conn.recv(65536)
+os.killpg(proc.pid, signal.SIGTERM)
+time.sleep(0.5)
+tokens = dict(json.loads(auth.read_text())['tokens'], refresh_token='rt_after_stop')
+body = json.dumps(tokens).encode()
+try:
+    conn.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+except OSError:
+    pass
+conn.close()
+proc.wait(20)
+saved = ''
+for _ in range(50):
+    saved = json.loads(auth.read_text())['tokens']['refresh_token']
+    if saved == 'rt_after_stop':
+        break
+    time.sleep(0.1)
+assert saved == 'rt_after_stop', 'the reply was lost'
+assert not records(), 'a saved reply left the login blocked'
+PY
+)
+
+test_refresh_token_is_sent_only_once() (
+  setup_home_profiles
+  local output answer live profile record
+  export MOCK_REQUEST_LOG="$HOME/requests" CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  export MOCK_ROTATED_ID="$beta_id"
+  printf '%s\n' '#!/bin/bash' 'touch "$HOME/started"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  start_home_mock rt_dead
+  # The server may have used the token: never send it again, from the snapshot
+  # (beta) or from live auth (alpha).
+  sed "s/rt_beta/rt_interrupted/" "$profiles/beta/auth.json" > "$HOME/interrupted"
+  for profile in beta alpha; do
+    live=""; [[ "$profile" == beta ]] || live=live
+    for answer in partial 503 redirect dead; do
+      set_refresh_token "$profile" "rt_$answer" $live
+      cp "$profiles/$profile/auth.json" "$HOME/before"
+      : > "$MOCK_REQUEST_LOG"
+      ! output=$("$cli" refresh-tokens --force "$profile" 2>&1) || fail "$answer reported success"
+      assert_not_contains "$output" "rt_$answer"
+      ! output=$("$cli" refresh-tokens --force "$profile" 2>&1) || fail "$answer: a second try reported success"
+      assert_contains "$output" "already spent or pending"
+      [[ "$(grep -c '^POST' "$MOCK_REQUEST_LOG")" == 1 ]] || fail "$profile sent its refresh token twice after $answer"
+      cmp "$HOME/before" "$profiles/$profile/auth.json" || fail "$answer changed the saved login"
+      ! "$cli" touch "$profile" >/dev/null 2>&1 || fail "touch ran Codex with a token that may be spent"
+      [[ ! -e "$HOME/started" ]] || fail "touch started Codex after $answer"
+    done
+    for record in "$profiles/$profile"/auth.json.rotated.*; do
+      [[ "$(file_mode "$record")" == 0o600 ]] || fail "a recovery record is readable by others"
+    done
+    grep -q rotated_rt_partial "$profiles/$profile"/auth.json.rotated.* || fail "lost the partial replacement"
+    set_refresh_token "$profile" "rt_done_$profile" $live
+  done
+
+  # Refused before use: the same token may be tried again.
+  : > "$MOCK_REQUEST_LOG"
+  set_refresh_token beta rt_429
+  ! "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "429 reported success"
+  ! output=$("$cli" refresh-tokens --force beta 2>&1) || fail "429 reported success"
+  assert_contains "$output" "can be tried again"
+  [[ "$(grep -c '^POST' "$MOCK_REQUEST_LOG")" == 2 ]] || fail "a refused refresh blocked the token"
+  set_refresh_token beta rt_beta
+  ! CODEX_AUTH_TOKEN_URL="$(cat "$HOME/port.refused")" "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "no connection reported success"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "a failed connection blocked the token"
+  grep -q rotated_rt_beta "$profiles/beta/auth.json" || fail "beta did not rotate"
+  # The connection opens but never gets as far as a request (no TLS here).
+  set_refresh_token beta rt_tls
+  : > "$MOCK_REQUEST_LOG"
+  ! output=$(CODEX_AUTH_TOKEN_URL="https${CODEX_AUTH_TOKEN_URL#http}" "$cli" refresh-tokens --force beta 2>&1) || fail "a failed handshake reported success"
+  assert_contains "$output" "nothing sent"
+  ! grep -q '^POST' "$MOCK_REQUEST_LOG" || fail "the test reached the token endpoint"
+  "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "a connection that sent nothing blocked the token"
+
+  # Codex renewed the live login since the last switch: touch must check that one.
+  set_refresh_token alpha rt_saved
+  sed 's/rt_saved/rt_503/' "$profiles/alpha/auth.json" > "$CODEX_HOME/auth.json"
+  ! "$cli" refresh-tokens --force alpha >/dev/null 2>&1 || fail "503 reported success"
+  ! "$cli" touch alpha >/dev/null 2>&1 || fail "touch used a live token that may be spent"
+  [[ ! -e "$HOME/started" ]] || fail "touch started Codex with a live token that may be spent"
+)
+
+test_home_keeps_a_spent_token_blocked() (
+  setup_home_profiles
+  local output
+  export MOCK_REQUEST_LOG="$HOME/requests" MOCK_ROTATED_ID="$beta_id"
+  start_home_mock
+  # The server may have used this token, so a move must not make it usable again.
+  set_refresh_token beta rt_503
+  ! "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "503 reported success"
+  output=$("$cli" home beta 2>&1) || assert_contains "$output" "already spent or pending"
+  ! "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "a second refresh reported success"
+  [[ "$(grep -c '^POST' "$MOCK_REQUEST_LOG")" == 1 ]] || fail "home let the same refresh token be sent twice"
+  ! "$cli" env beta >/dev/null 2>&1 || fail "env hands Codex a token that may be spent"
+)
+
+test_refresh_installs_only_its_own_login() (
+  setup_home_profiles
+  local output profile
+  # The server answers every grant with a third user's tokens.
+  export MOCK_ROTATED_ID="$(make_jwt other@example.com sub_other 1900000000)"
+  start_home_mock
+  for profile in alpha beta; do
+    cp "$profiles/$profile/auth.json" "$HOME/before"
+    cp "$CODEX_HOME/auth.json" "$HOME/live"
+    ! output=$("$cli" refresh-tokens --force "$profile" 2>&1) || fail "installed another user's tokens"
+    assert_contains "$output" "reply is for another login"
+    cmp "$HOME/before" "$profiles/$profile/auth.json" || fail "another user's tokens reached $profile"
+    cmp "$HOME/live" "$CODEX_HOME/auth.json" || fail "another user's tokens went live"
+    grep -q "rotated_rt_$profile" "$profiles/$profile"/auth.json.rotated.* || fail "the reply was not kept"
+  done
+)
+
+test_refresh_sends_the_newer_chain_and_respects_a_logout() (
+  setup_home_profiles
+  local output stamp older newer live="$CODEX_HOME/auth.json"
+  export MOCK_ROTATED_ID="$(make_jwt alpha@example.com sub_alpha 1900000000)" MOCK_POST_SWAP=":$HOME/custom/gone"
+  start_home_mock
+  cp "$profiles/alpha/auth.json" "$HOME/alpha.good"
+  # Compared as text, the older stamp of each pair looks newer or equal.
+  for stamp in 2026-06-04T12:00:00+02:00=2026-06-04T10:30:00Z 2026-06-04T10:00:00.123456100Z=2026-06-04T10:00:00.123456200Z; do
+    older=${stamp%=*} newer=${stamp#*=}
+    sed "s/^{/{\"last_refresh\":\"$older\",/; s/rt_alpha/rt_old/" "$HOME/alpha.good" > "$live"
+    sed "s/^{/{\"last_refresh\":\"$newer\",/; s/rt_alpha/rt_new/" "$HOME/alpha.good" > "$profiles/alpha/auth.json"
+    output=$("$cli" refresh-tokens --force alpha 2>&1) || fail "refresh failed: $output"
+    grep -q rotated_rt_new "$profiles/alpha/auth.json" || fail "sent the older live token ($older)"
+    grep -q '"rt_old"' "$live" || fail "changed the superseded live login"
+    # switch must not save the older live login over the newer snapshot either.
+    "$cli" switch beta >/dev/null 2>&1 || fail "switch failed"
+    grep -q rotated_rt_new "$profiles/alpha/auth.json" || fail "switch saved an older login over a newer one ($older)"
+  done
+
+  # Two logins without a usable date: the replaced one is kept.
+  sed "s/rt_alpha/rt_undated/" "$HOME/alpha.good" > "$live"
+  cp "$HOME/alpha.good" "$profiles/alpha/auth.json"
+  "$cli" switch beta >/dev/null 2>&1 || fail "switch failed"
+  grep -q rt_undated "$profiles/alpha/auth.json" || fail "switch did not save the live login"
+  cmp "$HOME/alpha.good" "$profiles/alpha/auth.json.replaced" || fail "dropped a login without knowing it was older"
+
+  # A logout while the grant is in flight stays a logout.
+  kill "$server_pid" && rm "$HOME/port"
+  export MOCK_POST_SWAP=":$live"
+  start_home_mock
+  cp "$HOME/alpha.good" "$live"
+  cp "$HOME/alpha.good" "$profiles/alpha/auth.json"
+  output=$("$cli" refresh-tokens --force alpha 2>&1) || fail "refresh failed: $output"
+  [[ ! -e "$live" ]] || fail "a refresh logged alpha in again after a logout"
+  grep -q rotated_rt_alpha "$profiles/alpha/auth.json" || fail "lost the new login after a logout"
+)
+
+test_refresh_batch_isolates_broken_and_duplicate_profiles() (
+  setup_home_profiles
+  local output live="$CODEX_HOME/auth.json"
+  export MOCK_REQUEST_LOG="$HOME/requests" MOCK_ROTATED_ID=opaque
+  start_home_mock
+  create_profile_fixture "$CODEX_HOME" copy1 copy@example.com acct_copy t rt
+  create_profile_fixture "$CODEX_HOME" copy2 copy@example.com acct_copy t rt
+  create_profile_fixture "$CODEX_HOME" empty empty@example.com acct_empty
+  create_profile_fixture "$CODEX_HOME" torn torn@example.com acct_torn
+  create_profile_fixture "$CODEX_HOME" zed zed@example.com acct_zed
+  set_refresh_token copy2 rt_copy1
+  rm "$profiles/empty/auth.json"
+  printf '{"tok' > "$profiles/torn/auth.json"
+  # An API key as the default login says nothing about the saved ones.
+  rm -r "$profiles/alpha" "$profiles/beta" "$CODEX_HOME/accounts/current_profile"
+  printf '{"OPENAI_API_KEY":"sk-test","tokens":null}' > "$live"
+  cp "$live" "$HOME/live"
+  ! output=$("$cli" refresh-tokens --force --all 2>&1) || fail "a batch with broken profiles reported success"
+  grep -q rotated_rt_zed "$profiles/zed/auth.json" || fail "broken profiles stopped the last one: $output"
+  assert_contains "$output" "'copy1' and 'copy2' hold the same login"
+  assert_contains "$output" "'empty' is missing auth.json"
+  assert_contains "$output" "Cannot read the login in"
+  [[ "$(grep -c '^POST' "$MOCK_REQUEST_LOG")" == 1 ]] || fail "sent a shared refresh token"
+  cmp "$HOME/live" "$live" || fail "changed the API key login"
+
+  # touch, too, goes on after a profile without a login.
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' 'exit 0' > "$CODEX_AUTH_CODEX_BIN" && chmod +x "$CODEX_AUTH_CODEX_BIN"
+  ! output=$("$cli" touch --all 2>&1) || fail "touch hid a broken profile"
+  assert_contains "$output" "Touched 'zed'"
+)
+
+test_refresh_reports_where_an_unsaved_login_is() (
+  setup_home_profiles
+  local output
+  export MOCK_ROTATED_ID="$(make_jwt alpha@example.com sub_alpha 1900000000)" REAL_PYTHON=$(command -v python3)
+  export UNWRITABLE="$profiles/alpha/auth.json"
+  start_home_mock
+  # Installing the new tokens in the snapshot fails.
+  cat > "$HOME/python3" <<'SCRIPT'
+#!/bin/bash
+if [[ ${11:-} != "$CODEX_AUTH_TOKEN_URL" ]]; then exec "$REAL_PYTHON" "$@"; fi
+{ cat <<'PY'
+import os
+real_replace = os.replace
+def replace(source, target):
+    if str(target) == os.environ['UNWRITABLE']:
+        raise OSError('read-only')
+    real_replace(source, target)
+os.replace = replace
+PY
+cat; } | "$REAL_PYTHON" "$@"
+SCRIPT
+  chmod +x "$HOME/python3"
+  ! output=$(PATH="$HOME:$PATH" "$cli" refresh-tokens --force alpha 2>&1) || fail "reported a login that was not saved as healthy"
+  assert_contains "$output" "could not be saved to the profile"
+  grep -q rotated_rt_alpha "$CODEX_HOME/auth.json" || fail "the live login missed the new tokens"
+  grep -q rotated_rt_alpha "$profiles/alpha"/auth.json.rotated.* || fail "the message names a file without the tokens"
+  grep -q lastRefreshError "$profiles/alpha/usage.json" || fail "the failure was not recorded"
+)
+
+test_refresh_failure_stays_until_the_login_is_renewed() (
+  setup_home_profiles
+  make_login_stub
+  local output usage="$profiles/beta/usage.json"
+  export MOCK_ROTATED_ID="$beta_id"
+  start_home_mock
+  set_refresh_token beta rt_429
+  ! "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "a refused refresh reported success"
+  grep -q lastRefreshError "$usage" || fail "the failure was not recorded"
+  CODEX_AUTH_NOW=1780000000 "$cli" refresh-tokens beta >/dev/null 2>&1 || fail "a fresh access token was not skipped"
+  grep -q lastRefreshError "$usage" || fail "a skipped refresh cleared the failure"
+  sed 's/rt_429/rt_renewed/' "$profiles/beta/auth.json" > "$HOME/incoming"
+  "$cli" add beta >/dev/null 2>&1 || fail "add failed"
+  ! grep -q lastRefreshError "$usage" || fail "a new login left the old failure"
+)
+
+test_refresh_leaves_an_expiring_login_to_a_running_codex() (
+  # Only Linux shows which home a process uses.
+  [[ -d /proc/self ]] || exit 0
+  setup_home_profiles
+  local output pid
+  export MOCK_ROTATED_ID="$(make_jwt alpha@example.com sub_alpha 1900000000)" MOCK_REQUEST_LOG="$HOME/requests"
+  start_home_mock
+  : > "$MOCK_REQUEST_LOG"
+  cp "$(command -v python3)" "$HOME/codex"
+  "$HOME/codex" -I -S -c 'import time; time.sleep(30)' &
+  pid=$!
+  trap 'kill "$pid" "$server_pid" 2>/dev/null || true' EXIT
+  sleep 0.3
+  # Five minutes before the access token ends, Codex refreshes by itself.
+  output=$(CODEX_AUTH_NOW=1899999700 "$cli" refresh-tokens alpha 2>&1) || fail "refresh failed: $output"
+  assert_contains "$output" "in use by a running Codex"
+  [[ ! -s "$MOCK_REQUEST_LOG" ]] || fail "sent a token that a running Codex may be sending"
+  # Codex cannot refresh a saved profile, and well before the end it does not.
+  CODEX_AUTH_NOW=1899999700 "$cli" refresh-tokens beta >/dev/null 2>&1 || true
+  [[ "$(grep -c '^POST' "$MOCK_REQUEST_LOG")" == 1 ]] || fail "a running Codex blocked another profile"
+  CODEX_AUTH_NOW=1899900000 "$cli" refresh-tokens alpha >/dev/null 2>&1 || fail "refresh failed"
+  grep -q rotated_rt_alpha "$profiles/alpha/auth.json" || fail "a running Codex blocked an early refresh"
+)
+
+test_login_without_a_user_is_not_taken_for_a_known_one() (
+  setup_home_profiles
+  # Same workspace, but nothing says who it is.
+  printf '{"tokens":{"account_id":"acct_alpha","access_token":"opaque","refresh_token":"rt_unknown"}}' > "$CODEX_HOME/auth.json"
+  cp "$profiles/alpha/auth.json" "$HOME/before"
+  "$cli" switch beta >/dev/null 2>&1 || fail "switch failed"
+  cmp "$HOME/before" "$profiles/alpha/auth.json" || fail "saved an unknown login as alpha"
+)
+
+test_reset_uses_the_login_it_checked() (
+  setup_home_profiles
+  local output
+  export MOCK_REQUEST_LOG="$HOME/requests" MOCK_GET_SWAP="$HOME/swap:$profiles/beta/auth.json"
+  # While the limits are read, the profile gets another user's login.
+  sed 's/acct_beta/acct_other/' "$profiles/beta/auth.json" > "$HOME/swap"
+  start_home_mock
+  export CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits"
+  ! output=$("$cli" reset beta --yes 2>&1) || fail "reset spent a credit of another login"
+  [[ ! -e "$HOME/swap" ]] || fail "the test did not swap the login"
+  assert_not_contains "$(cat "$MOCK_REQUEST_LOG")" "POST"
+)
+
 main() {
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
@@ -3859,6 +4179,17 @@ main() {
   test_remove_only_deletes_saved_profiles
   test_touch_keeps_a_login_made_meanwhile
   test_interrupted_home_move_can_be_finished
+  test_refresh_token_is_sent_only_once
+  test_stopping_a_refresh_never_costs_the_login
+  test_home_keeps_a_spent_token_blocked
+  test_refresh_installs_only_its_own_login
+  test_refresh_sends_the_newer_chain_and_respects_a_logout
+  test_refresh_batch_isolates_broken_and_duplicate_profiles
+  test_refresh_reports_where_an_unsaved_login_is
+  test_refresh_failure_stays_until_the_login_is_renewed
+  test_refresh_leaves_an_expiring_login_to_a_running_codex
+  test_login_without_a_user_is_not_taken_for_a_known_one
+  test_reset_uses_the_login_it_checked
 }
 
 main "$@"
