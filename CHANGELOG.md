@@ -11,6 +11,7 @@ Newest releases go at the top.
 - The installer refuses destinations where the completion script would overwrite the executable, requires Python 3.8 or newer, and works on Bash 3.2 when nothing is left to install. `cron delete --all` works on Bash 3.2 too.
 - `codex-auth update` updates completions installed with `--completion-dir`. A failed automatic update no longer stops the command you ran, and piped commands never get the update prompt.
 - `install.sh` run from a checkout now honours `--from` and `CODEX_AUTH_INSTALL_FROM`. It used to install the checkout's own files anyway.
+- `codex-auth update` no longer mistakes files that another local user left in `/tmp` for a checkout and installs them.
 
 ## 0.15.1 - 2026-12-23
 

@@ -4061,15 +4061,15 @@ cron_install_file() {
 }
 
 # Run "$@" holding one kernel flock per crontab, whatever CODEX_HOME is: the
-# override file itself, or a per-user file in /tmp (fixed, because TMPDIR and
-# HOME can differ between two sessions that edit the same crontab).
+# override file itself, or a file in the home directory from the user database
+# (HOME can differ between two sessions that edit the same crontab, and another
+# local user could block a fixed name in /tmp).
 cron_with_lock() {
   ensure_dirs
   local path="${CODEX_AUTH_CRONTAB_FILE:-}"
   if [[ -z "$path" ]]; then
-    path="/tmp/codex-auth-cron-$EUID.lock"
-    [[ -e "$path" || -L "$path" ]] || (umask 077; : >> "$path") || die "Could not create $path"
-    [[ -f "$path" && ! -L "$path" && -O "$path" ]] || die "Refusing to use $path as the cron lock: it is not your own regular file"
+    path=$(python3 -I -S -c 'import os, pwd; print(pwd.getpwuid(os.geteuid()).pw_dir)' 2>/dev/null) || die "Could not find your home directory in the user database"
+    path="$path/.codex-auth-cron.lock"
   fi
   (
     { exec 8>>"$path"; } 2>/dev/null || die "Could not open $path for writing"

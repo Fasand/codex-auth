@@ -316,8 +316,10 @@ bin_dir=${bin_dir:-$prefix/bin}
 completion_dir=${completion_dir:-$prefix/share/bash-completion/completions}
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 local_root=""
-# A source the user named wins over the checkout this script sits in.
-if [[ -z "$from_base" && -f "$script_dir/bin/codex-auth" && -f "$script_dir/completions/codex-auth.bash" ]]; then
+# A source the user named wins over the checkout this script sits in. The name
+# matters: update runs a downloaded copy straight from /tmp, where files planted
+# by another local user must not pass for a checkout.
+if [[ -z "$from_base" && "$(basename -- "${BASH_SOURCE[0]}")" == install.sh && -f "$script_dir/bin/codex-auth" && -f "$script_dir/completions/codex-auth.bash" ]]; then
   local_root=$script_dir
 fi
 from_base=${from_base:-$DEFAULT_FROM_BASE}
@@ -497,8 +499,10 @@ mkdir -p "$bin_dir"
 bin_dir=$(CDPATH= cd -- "$bin_dir" && pwd -P)
 [[ ! -d "$bin_dir/codex-auth" ]] || die "$bin_dir/codex-auth is a directory; choose another --bin-dir"
 if [[ $skip_completions -eq 0 ]]; then
+  # Resolved before it is created, so a refusal leaves nothing behind.
+  completion_dir=$(python3 -I -S -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$completion_dir")
+  [[ "$completion_dir/" != "$bin_dir/codex-auth/"* ]] || die "--completion-dir cannot be inside $bin_dir/codex-auth, where the executable goes"
   mkdir -p "$completion_dir"
-  completion_dir=$(CDPATH= cd -- "$completion_dir" && pwd -P)
   [[ ! "$bin_dir" -ef "$completion_dir" ]] || die "The executable and the completion script would both be $bin_dir/codex-auth; choose another --completion-dir"
   [[ ! -d "$bin_dir/codex-auth" ]] || die "--completion-dir cannot be inside $bin_dir/codex-auth, where the executable goes"
   [[ ! -d "$completion_dir/codex-auth" ]] || die "$completion_dir/codex-auth is a directory; choose another --completion-dir"
