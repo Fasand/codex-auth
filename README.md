@@ -4,7 +4,7 @@ Manage multiple ChatGPT Codex `auth.json` profiles from the command line.
 
 `codex-auth` is a small, practical utility for saving, switching, listing, and refreshing multiple Codex login profiles. It is vibe-coded in the best sense: built quickly, kept useful, and polished enough to share.
 
-Current version: `0.15.1`
+Current version: `0.15.2`
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 
@@ -51,7 +51,7 @@ These must already exist before `codex-auth` is usable:
 
 The installer can check for and, on supported systems, best-effort install these dependencies:
 
-- `python3` for the utility's JSON and network helpers
+- `python3` (3.8 or newer) for the utility's JSON and network helpers
 - `curl` for no-clone installs and updates
 - `fzf` for the nicer interactive profile picker
 - Bash completion support for auto-loading completions
@@ -82,7 +82,7 @@ This installs:
 - `codex-auth` to `~/.local/bin/codex-auth`
 - Bash completions to `~/.local/share/bash-completion/completions/codex-auth`
 
-You can change the destination with `--prefix`, `--bin-dir`, `--completion-dir`, or skip completions entirely with `--skip-completions`.
+You can change the destination with `--prefix`, `--bin-dir`, `--completion-dir`, or skip completions entirely with `--skip-completions`. Both files are named `codex-auth`, so the installer refuses a `--completion-dir` that is the same directory as `--bin-dir`. `codex-auth update` reuses the completion directory you chose.
 
 ## Dependency checks
 
@@ -134,7 +134,7 @@ Existing installations continue to update in place; you do not need to remove an
 
 Installed copies check for a new version at most once per day: the first interactive command of the day fetches the tiny `VERSION` file from the raw GitHub base (2s connect / 4s total budget) and, if a newer release exists, asks `Update now? [Y/n]`. Pressing Enter updates immediately and skips the command you were running — re-run it afterwards. Declining continues normally and stays quiet until the next day's check.
 
-The check never runs for scripts, pipes, or cron jobs (interactive terminals only), never in a local git checkout, and any failure — offline, timeout, missing `curl` — silently skips the check without affecting your command. Failed attempts are cached too, so an offline machine pays the timeout at most once per day.
+The check never runs for scripts, pipes (including piped output), or cron jobs (interactive terminals only), never in a local git checkout, and any failure — offline, timeout, missing `curl` — silently skips the check without affecting your command. Failed attempts are cached too, so an offline machine pays the timeout at most once per day.
 
 - `CODEX_AUTH_NO_UPDATE_CHECK=1` disables the check entirely.
 - `CODEX_AUTH_UPDATE_CHECK_TTL_SECONDS` overrides the once-per-day interval (default `86400`).
@@ -290,7 +290,9 @@ What `codex-auth` does about it:
 - Cron entries are wrapped in `# BEGIN codex-auth touch ...` / `# END codex-auth touch ...` markers, so delete/list operations only manage jobs created by `codex-auth`.
 - Scheduled refresh output is appended to `~/.codex/accounts/cron/touch.log` by default. The cron runner prints timestamped start/end lines around the refresh output.
 - Generated jobs call `codex-auth cron run ...` so logs include the managed job id, start/end timestamps, and final exit status without making the crontab line itself more complex. `cron run` rotates tokens via `refresh-tokens` and then refreshes usage; it no longer sends model requests through `codex exec`.
-- If you use a non-default `CODEX_HOME`, the generated cron command preserves it. The generated command also sets a minimal `PATH` containing the resolved `codex` executable's directory, which helps cron run `codex` installations from tools like `nvm` without depending on your interactive shell startup files.
+- If you use a non-default `CODEX_HOME`, the generated cron command preserves it. Relative home and log paths are made absolute, and the log directory is created. The command also sets a minimal `PATH` that starts with the directory of the Python interpreter in use, so it does not depend on your shell startup files. The job never runs `codex`. `CODEX_AUTH_CRON_PATH` overrides that `PATH`; every entry must be absolute.
+- Cron edits hold one kernel `flock` per crontab from read to install, whichever `CODEX_HOME` you use, and wait up to 60 seconds for each other (`CODEX_AUTH_LOCK_WAIT`). If the current crontab cannot be read, nothing is changed.
+- A managed block that lost its `END` line or holds more than one job line is reported and left alone; fix it with `crontab -e`.
 - Set `CODEX_AUTH_DISABLE_WHIPTAIL=1` if you prefer the plain numbered cron setup prompts even when `whiptail` is installed.
 
 ### Session statistics

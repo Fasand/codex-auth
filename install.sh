@@ -258,7 +258,7 @@ install_packages() {
 prefix="${PREFIX:-$HOME/.local}"
 bin_dir=""
 completion_dir=""
-from_base="${CODEX_AUTH_INSTALL_FROM:-$DEFAULT_FROM_BASE}"
+from_base="${CODEX_AUTH_INSTALL_FROM:-}"
 skip_completions=0
 check_deps_only=0
 install_deps=0
@@ -316,9 +316,13 @@ bin_dir=${bin_dir:-$prefix/bin}
 completion_dir=${completion_dir:-$prefix/share/bash-completion/completions}
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 local_root=""
-if [[ -f "$script_dir/bin/codex-auth" && -f "$script_dir/completions/codex-auth.bash" ]]; then
+# A source the user named wins over the checkout this script sits in. The name
+# matters: update runs a downloaded copy straight from /tmp, where files planted
+# by another local user must not pass for a checkout.
+if [[ -z "$from_base" && "$(basename -- "${BASH_SOURCE[0]}")" == install.sh && -f "$script_dir/bin/codex-auth" && -f "$script_dir/completions/codex-auth.bash" ]]; then
   local_root=$script_dir
 fi
+from_base=${from_base:-$DEFAULT_FROM_BASE}
 remote_mode=1
 if [[ -n "$local_root" ]]; then
   remote_mode=0
@@ -333,6 +337,11 @@ declare -a missing_optional=()
 declare -a installable_features=()
 declare -a installable_packages=()
 
+# codex-auth needs Python 3.8 (pathlib's unlink(missing_ok=True)).
+python_ok() {
+  python3 -I -S -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1
+}
+
 collect_dependency_state() {
   missing_required_runtime=()
   missing_manual_prereqs=()
@@ -340,7 +349,7 @@ collect_dependency_state() {
   installable_features=()
   installable_packages=()
 
-  if ! have_cmd python3; then
+  if ! python_ok; then
     missing_required_runtime+=("python3")
     append_unique installable_features "python3"
   fi
@@ -366,7 +375,7 @@ collect_dependency_state() {
 
   local feature package
   if [[ -n "$package_manager" ]]; then
-    for feature in "${installable_features[@]}"; do
+    for feature in ${installable_features[@]+"${installable_features[@]}"}; do
       if package=$(package_for_feature "$package_manager" "$feature" 2>/dev/null); then
         append_unique installable_packages "$package"
       fi
@@ -379,7 +388,7 @@ print_dependency_report() {
   printf 'Dependency check (%s, %s, %s)\n' "$os_name" "${package_manager:-no package manager detected}" "$([[ $remote_mode -eq 1 ]] && echo remote || echo local-checkout)"
   echo "Required"
   if array_contains "python3" "missing_required_runtime"; then
-    print_status_line "missing" "python3"
+    print_status_line "missing" "python3" "3.8 or newer required"
   else
     print_status_line "ok" "python3"
   fi
@@ -485,6 +494,20 @@ if (( $(array_len missing_required_runtime) > 0 || $(array_len missing_manual_pr
   die "Cannot continue until the required prerequisites are available"
 fi
 
+# Both files are named codex-auth: check where they land before writing either.
+mkdir -p "$bin_dir"
+bin_dir=$(CDPATH= cd -- "$bin_dir" && pwd -P)
+[[ ! -d "$bin_dir/codex-auth" ]] || die "$bin_dir/codex-auth is a directory; choose another --bin-dir"
+if [[ $skip_completions -eq 0 ]]; then
+  # Resolved before it is created, so a refusal leaves nothing behind.
+  completion_dir=$(python3 -I -S -X utf8 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$completion_dir")
+  [[ "$completion_dir/" != "$bin_dir/codex-auth/"* ]] || die "--completion-dir cannot be inside $bin_dir/codex-auth, where the executable goes"
+  mkdir -p "$completion_dir"
+  [[ ! "$bin_dir" -ef "$completion_dir" ]] || die "The executable and the completion script would both be $bin_dir/codex-auth; choose another --completion-dir"
+  [[ ! -d "$bin_dir/codex-auth" ]] || die "--completion-dir cannot be inside $bin_dir/codex-auth, where the executable goes"
+  [[ ! -d "$completion_dir/codex-auth" ]] || die "$completion_dir/codex-auth is a directory; choose another --completion-dir"
+fi
+
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
 
@@ -504,12 +527,16 @@ else
   fi
 fi
 
-mkdir -p "$bin_dir"
+if [[ $skip_completions -eq 0 ]]; then
+  # Record the completion directory in the installed copy for codex-auth update.
+  LINE="INSTALLED_COMPLETION_DIR=$(printf '%q' "$completion_dir")" LC_ALL=C \
+    awk '/^INSTALLED_COMPLETION_DIR=/ { print ENVIRON["LINE"]; next } { print }' "$executable_src" > "$executable_src.new"
+  mv "$executable_src.new" "$executable_src"
+fi
 install -m 0755 "$executable_src" "$bin_dir/codex-auth"
 echo "Installed codex-auth to $bin_dir/codex-auth"
 
 if [[ $skip_completions -eq 0 ]]; then
-  mkdir -p "$completion_dir"
   install -m 0644 "$completion_src" "$completion_dir/codex-auth"
   echo "Installed Bash completion to $completion_dir/codex-auth"
 fi
