@@ -3040,9 +3040,7 @@ add_profile() {
   saved_auth=$(profile_auth_path "$profile_name")
   saved_meta=$(profile_meta_path "$profile_name")
   if auth_is_usable "$saved_auth"; then
-    # Older versions could leave a missing, torn or outdated meta.json.
-    live_auth_matches_profile "$saved_auth" "$saved_meta" snapshot \
-      || write_meta_file "$profile_name" "$saved_auth" "$saved_meta" || true
+    ensure_meta "$profile_name" || true
     live_auth_matches_profile "$AUTH_FILE" "$saved_meta" snapshot \
       || die "You signed in with a different account than '$profile_name'; '$profile_name' unchanged. To reuse the name, first run: codex-auth remove $profile_name"
   fi
@@ -3689,19 +3687,16 @@ login_saved_as_other() {
   return 1
 }
 
-# Without a readable meta.json a renewed login is not recognized: rebuild it from
-# the saved login. A homed profile checks its identity against meta.json only.
+# A renewed login is recognized by meta.json: rebuild one that is missing, damaged
+# or describes another account. Only a usable saved login may replace it. A homed
+# profile checks its identity against meta.json only.
 ensure_meta() {
   local auth meta
   is_homed "$1" && return 0
   auth=$(profile_auth_path "$1")
   meta=$(profile_meta_path "$1")
-  [[ -f "$auth" ]] || return 1
-  python3 -I -S -X utf8 - "$meta" 2>/dev/null <<'PY' || write_meta_file "$1" "$auth" "$meta" 2>/dev/null
-import json
-import sys
-sys.exit(not json.load(open(sys.argv[1], encoding='utf-8')).get('profileName'))
-PY
+  grep -q '"profileName"' "$meta" 2>/dev/null && live_auth_matches_profile "$auth" "$meta" snapshot && return 0
+  auth_is_usable "$auth" && write_meta_file "$1" "$auth" "$meta" 2>/dev/null
 }
 
 find_live_profile() {

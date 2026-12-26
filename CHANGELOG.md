@@ -7,7 +7,7 @@ Newest releases go at the top.
 - `reset` redeems a credit only when the server gives a clear number above zero. Before, a count sent as the text `"0"` passed for a usable credit.
 - `touch --all` stops when someone signs in with an unsaved account while it runs, and leaves that login live. Before, the next profile replaced it.
 - `save` refuses to replace a newer login of the same account with an older one. If the two cannot be compared, it keeps the earlier one beside the profile as `auth.json.replaced`.
-- `switch` no longer saves a live login without tokens over a good profile. It stops when Codex renews the live login during the switch, and it recognizes a renewed login even if the profile's `meta.json` is missing or damaged.
+- `switch` no longer saves a live login without tokens over a good profile. It stops when Codex renews the live login during the switch, and it recognizes a renewed login even if the profile's `meta.json` is missing, damaged or describes another account.
 - `refresh-tokens` checks the workspace of the server's reply against the saved account too.
 - Interrupting the usage lookup at the end of `add` no longer blocks the next `add`.
 - `current` and `token-status` still show the active profile after Codex renewed its tokens. A failed usage lookup no longer hides a failed token renewal, and `touch` reports a renewed refresh token.
