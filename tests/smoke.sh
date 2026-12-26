@@ -4359,6 +4359,33 @@ test_missing_meta_does_not_lose_renewed_tokens() (
   done
 )
 
+test_meta_of_another_account_does_not_lose_renewed_tokens() (
+  setup_home_profiles
+  local bad
+  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  cp "$profiles/alpha/meta.json" "$HOME/meta.good"
+  # A save cut off between its two files, or a copy by hand.
+  for bad in "$(cat "$profiles/beta/meta.json")" '{}'; do
+    printf '%s' "$bad" > "$profiles/alpha/meta.json"
+    cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+    printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
+    set_refresh_token alpha "rt_old_${#bad}"
+    sed "s/rt_old_${#bad}/rt_live_${#bad}/" "$profiles/alpha/auth.json" > "$CODEX_HOME/auth.json"
+    "$cli" switch gamma >/dev/null 2>&1 || fail "switch failed"
+    grep -q "rt_live_${#bad}" "$profiles/alpha/auth.json" || fail "switch lost renewed tokens (meta.json: $bad)"
+    grep -q acct_alpha "$profiles/alpha/meta.json" || fail "alpha still has another meta.json: $bad"
+    grep -q acct_beta "$profiles/beta/meta.json" || fail "beta lost its meta.json"
+  done
+  # A damaged login says nothing about its account: the good record stays.
+  cp "$HOME/meta.good" "$profiles/alpha/meta.json"
+  printf '{"tokens":{"account_id":"acct_loose","access_token":"l","refresh_token":"rt_loose"}}' > "$CODEX_HOME/auth.json"
+  for bad in '{}' '{"tok' '{"tokens":{"account_id":"acct_beta"}}'; do
+    printf '%s' "$bad" > "$profiles/alpha/auth.json"
+    "$cli" list >/dev/null 2>&1 || true
+    cmp "$HOME/meta.good" "$profiles/alpha/meta.json" || fail "a damaged login replaced a good meta.json: $bad"
+  done
+)
+
 test_switch_keeps_tokens_renewed_during_it() (
   setup_home_profiles
   local output
@@ -4660,6 +4687,7 @@ main() {
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
+  test_meta_of_another_account_does_not_lose_renewed_tokens
   test_switch_keeps_tokens_renewed_during_it
   test_refresh_refuses_another_workspace
   test_interrupted_usage_lookup_after_add_does_not_block_the_next_add
