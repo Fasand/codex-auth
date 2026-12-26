@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.7"
+EXPECTED_VERSION="0.15.8"
 
 # Inside tmux, the pickers would open a real fzf popup instead of the stub.
 unset TMUX TMUX_PANE
@@ -398,6 +398,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 },
             },
         }
+        if os.environ.get("MOCK_CREDITS"):
+            body["rate_limit_reset_credits"] = json.loads(os.environ["MOCK_CREDITS"])
         if token.endswith(".pick_pro"):
             body["plan_type"] = "pro"
             body["rate_limit"]["primary_window"]["used_percent"] = 5
@@ -619,7 +621,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2026-12-23" ]] || fail "the current release is not first in the changelog"
+  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2026-12-26" ]] || fail "the current release is not first in the changelog"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -1931,7 +1933,11 @@ command = sys.argv[1].split(None, 5)[5]
 print(re.split(r'(?<!\\)%', command)[0].replace(r'\%', '%'))
 PY
 )
-  (cd / && env -i HOME="$HOME" /bin/sh -c "$line") || true
+  # Cron's bare environment, plus the two stub addresses: never the real servers.
+  ! (cd / && env -i HOME="$HOME" CODEX_AUTH_TOKEN_URL="$CODEX_AUTH_TOKEN_URL" CODEX_AUTH_USAGE_URL="$CODEX_AUTH_USAGE_URL" /bin/sh -c "$line") \
+    || fail "the job hid a failed refresh"
+  assert_contains "$(cat "$HOME/100% dir/logs/a%b.log")" "could not connect; nothing sent"
+  assert_contains "$(cat "$HOME/100% dir/logs/a%b.log")" "END codex-auth refresh-tokens --all (job=custom-all status=1)"
   assert_contains "$(cat "$HOME/100% dir/logs/a%b.log")" "START codex-auth refresh-tokens --all (job=custom-all)"
   assert_not_contains "$(cat "$HOME/100% dir/logs/a%b.log")" "Unknown profile"
 
@@ -2898,7 +2904,7 @@ test_refresh_live_fallback_syncs_snapshot_when_live_account_matches() {
   local live_id
   live_id=$(make_jwt beta@example.com sub_beta 1900000000)
   cat > "$home_dir/auth.json" <<JSON
-{"tokens":{"access_token":"${live_id}token_live_beta","account_id":"acct_beta","id_token":"$live_id"}}
+{"tokens":{"access_token":"${live_id}token_live_beta","refresh_token":"rt_live_beta","account_id":"acct_beta","id_token":"$live_id"}}
 JSON
 
   port_file=$(mktemp)
@@ -3466,7 +3472,7 @@ rollout_file = Path(sys.argv[1])
 cache_file = Path(sys.argv[2])
 stat = rollout_file.stat()
 cache = {
-    "cache_schema_version": 1,
+    "cache_schema_version": 2,
     "sessions_dir": str(rollout_file.parents[3]),
     "entries": {
         "2026/04/12/rollout-a.jsonl": {
@@ -4268,6 +4274,265 @@ test_cron_schedule_is_not_a_command() (
   done
 )
 
+test_reset_counts_only_real_credits() (
+  setup_home_profiles
+  local output counts
+  export CODEX_AUTH_RESET_POLL_TRIES=0 MOCK_CONSUME_LOG="$HOME/consumed"
+  for counts in '"2","applicable_available_count":"0"' '"0","applicable_available_count":"1"' '2,"applicable_available_count":-1' \
+    '2,"applicable_available_count":"many"' '2,"applicable_available_count":[0]' '2,"applicable_available_count":true' '2'; do
+    export MOCK_CREDITS="{\"available_count\":$counts}"
+    start_home_mock
+    ! output=$(CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits" "$cli" reset beta --yes 2>&1) \
+      || fail "redeemed a credit with counts $counts"
+    [[ ! -e "$HOME/consumed" ]] || fail "sent a redeem request with counts $counts"
+    assert_contains "$output" "reset credit"
+    kill "$server_pid" && rm "$HOME/port"
+  done
+  # A usable credit sent as text still works.
+  export MOCK_CREDITS='{"available_count":"2","applicable_available_count":"1"}'
+  start_home_mock
+  output=$(CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits" "$cli" reset beta --yes 2>&1) \
+    || fail "refused a usable credit: $output"
+  [[ -s "$HOME/consumed" ]] || fail "did not redeem a usable credit"
+)
+
+test_touch_all_stops_at_a_login_made_meanwhile() (
+  setup_home_profiles
+  local output
+  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  # Someone signs in while codex runs for the first profile only.
+  printf '%s\n' '#!/bin/bash' 'echo run >> "$HOME/runs"' '[[ ! -e "$HOME/incoming" ]] || mv "$HOME/incoming" "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  printf '{"tokens":{"account_id":"acct_new","access_token":"n","refresh_token":"rt_new"}}' | tee "$HOME/new" > "$HOME/incoming"
+  ! output=$("$cli" touch --all 2>&1) || fail "touch --all hid the conflict"
+  cmp "$HOME/new" "$CODEX_HOME/auth.json" || fail "touch --all erased a login made meanwhile"
+  assert_contains "$output" "a login that no profile has"
+  [[ $(wc -l < "$HOME/runs") -eq 1 ]] || fail "touch --all went on after the conflict"
+)
+
+test_save_keeps_the_newer_login() (
+  setup_home_profiles
+  local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
+  stamp() { python3 -I -S -c 'import json,sys
+a=json.load(open(sys.argv[1])); a["last_refresh"]=sys.argv[2]; a["tokens"]["refresh_token"]=sys.argv[3]; json.dump(a,open(sys.argv[1],"w"))' "$@"; }
+  stamp "$live" 2026-06-01T00:00:00Z rt_spent
+  stamp "$snap" 2026-06-02T00:00:00Z rt_newest
+  ! output=$("$cli" save alpha 2>&1) || fail "save replaced a newer login with a spent one"
+  assert_contains "$output" "codex-auth switch alpha"
+  grep -q rt_newest "$snap" || fail "save lost the newest tokens"
+  # Newer live tokens are saved as before.
+  stamp "$live" 2026-06-03T00:00:00Z rt_renewed
+  "$cli" save alpha >/dev/null 2>&1 || fail "save refused newer tokens"
+  grep -q rt_renewed "$snap" || fail "save did not store newer tokens"
+  # No date to compare: the replaced login is kept beside it.
+  stamp "$live" unknown rt_undated
+  "$cli" save alpha >/dev/null 2>&1 || fail "save refused undated tokens"
+  grep -q rt_renewed "$snap.replaced" || fail "save dropped a login it could not compare"
+)
+
+test_switch_never_saves_a_login_without_tokens() (
+  setup_home_profiles
+  cp "$profiles/alpha/auth.json" "$HOME/before"
+  python3 -I -S - "$CODEX_HOME/auth.json" <<'PY'
+import json, sys
+auth = json.load(open(sys.argv[1]))
+del auth['tokens']['access_token'], auth['tokens']['refresh_token']
+json.dump(auth, open(sys.argv[1], 'w'))
+PY
+  "$cli" switch beta >/dev/null 2>&1 || fail "switch failed"
+  cmp "$HOME/before" "$profiles/alpha/auth.json" || fail "switch saved a login without tokens over alpha"
+)
+
+test_missing_meta_does_not_lose_renewed_tokens() (
+  setup_home_profiles
+  local meta
+  make_login_stub
+  for meta in missing '' '{"profileN' '[]'; do
+    cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+    printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
+    sed -i.bak "s/\"refresh_token\": *\"[^\"]*\"/\"refresh_token\":\"rt_live_${#meta}\"/" "$CODEX_HOME/auth.json"
+    if [[ "$meta" == missing ]]; then rm "$profiles/alpha/meta.json"; else printf '%s' "$meta" > "$profiles/alpha/meta.json"; fi
+    "$cli" switch beta >/dev/null 2>&1 || fail "switch failed"
+    grep -q "rt_live_${#meta}" "$profiles/alpha/auth.json" || fail "switch lost renewed tokens (meta.json: '$meta')"
+    grep -q acct_alpha "$profiles/alpha/meta.json" || fail "meta.json was not rebuilt ('$meta')"
+  done
+)
+
+test_meta_of_another_account_does_not_lose_renewed_tokens() (
+  setup_home_profiles
+  local bad
+  create_profile_fixture "$CODEX_HOME" gamma gamma@example.com acct_gamma
+  cp "$profiles/alpha/meta.json" "$HOME/meta.good"
+  # A save cut off between its two files, or a copy by hand.
+  for bad in "$(cat "$profiles/beta/meta.json")" '{}'; do
+    printf '%s' "$bad" > "$profiles/alpha/meta.json"
+    cp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json"
+    printf 'alpha\n' > "$CODEX_HOME/accounts/current_profile"
+    set_refresh_token alpha "rt_old_${#bad}"
+    sed "s/rt_old_${#bad}/rt_live_${#bad}/" "$profiles/alpha/auth.json" > "$CODEX_HOME/auth.json"
+    "$cli" switch gamma >/dev/null 2>&1 || fail "switch failed"
+    grep -q "rt_live_${#bad}" "$profiles/alpha/auth.json" || fail "switch lost renewed tokens (meta.json: $bad)"
+    grep -q acct_alpha "$profiles/alpha/meta.json" || fail "alpha still has another meta.json: $bad"
+    grep -q acct_beta "$profiles/beta/meta.json" || fail "beta lost its meta.json"
+  done
+  # A damaged login says nothing about its account: the good record stays.
+  cp "$HOME/meta.good" "$profiles/alpha/meta.json"
+  printf '{"tokens":{"account_id":"acct_loose","access_token":"l","refresh_token":"rt_loose"}}' > "$CODEX_HOME/auth.json"
+  for bad in '{}' '{"tok' '{"tokens":{"account_id":"acct_beta"}}'; do
+    printf '%s' "$bad" > "$profiles/alpha/auth.json"
+    "$cli" list >/dev/null 2>&1 || true
+    cmp "$HOME/meta.good" "$profiles/alpha/meta.json" || fail "a damaged login replaced a good meta.json: $bad"
+  done
+)
+
+test_switch_keeps_tokens_renewed_during_it() (
+  setup_home_profiles
+  local output
+  # Codex renews the live login after switch saved it and before it is replaced.
+  mkdir "$HOME/race"
+  sed 's/rt_alpha/rt_raced/' "$CODEX_HOME/auth.json" > "$HOME/raced"
+  printf '%s\n' '#!/bin/bash' 'case "$*" in "$CODEX_HOME/auth.json.tmp."*) [[ ! -e "$HOME/raced" ]] || mv "$HOME/raced" "$CODEX_HOME/auth.json" ;; esac' \
+    "exec $(command -v mktemp) \"\$@\"" > "$HOME/race/mktemp"
+  chmod +x "$HOME/race/mktemp"
+  ! output=$(PATH="$HOME/race:$PATH" "$cli" switch beta 2>&1) || fail "switch overwrote tokens renewed during it"
+  [[ ! -e "$HOME/raced" ]] || fail "the test did not reach the race window"
+  assert_contains "$output" "again"
+  grep -q rt_raced "$CODEX_HOME/auth.json" || fail "switch lost the renewed tokens"
+  [[ "$(cat "$CODEX_HOME/accounts/current_profile")" == alpha ]] || fail "a refused switch changed the marker"
+  "$cli" switch beta >/dev/null 2>&1 || fail "the second switch failed"
+  grep -q rt_raced "$profiles/alpha/auth.json" || fail "the second switch lost the renewed tokens"
+)
+
+test_refresh_refuses_another_workspace() (
+  setup_home_profiles
+  local output
+  # The saved login names its workspace only in account_id, not in the claims.
+  export MOCK_ROTATED_ID=$(python3 -I -S - <<'PY'
+import base64, json
+b64 = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip('=')
+print(f"{b64({'alg': 'none'})}.{b64({'email': 'beta@example.com', 'sub': 'sub_beta', 'exp': 1900000000, 'https://api.openai.com/auth': {'chatgpt_account_id': 'acct_elsewhere'}})}.")
+PY
+)
+  cp "$profiles/beta/auth.json" "$HOME/before"
+  start_home_mock
+  ! output=$("$cli" refresh-tokens --force beta 2>&1) || fail "accepted a login of another workspace"
+  assert_contains "$output" "another login"
+  cmp "$HOME/before" "$profiles/beta/auth.json" || fail "saved a login of another workspace as beta"
+  grep -q rotated_rt_beta "$profiles/beta"/auth.json.rotated.* || fail "the refused reply was not kept"
+)
+
+test_interrupted_usage_lookup_after_add_does_not_block_the_next_add() (
+  setup_home_profiles
+  make_login_stub
+  local pid live="$CODEX_HOME/auth.json"
+  printf '{"tokens":{"account_id":"acct_gamma","access_token":"g","refresh_token":"rt_gamma"}}' > "$HOME/incoming"
+  # A usage server that accepts and never answers.
+  python3 -I -S - "$HOME/hang" <<'PY' &
+import socket, sys, time
+server = socket.create_server(('127.0.0.1', 0))
+open(sys.argv[1], 'w').write(str(server.getsockname()[1]))
+connection = server.accept()
+open(sys.argv[1] + '.hit', 'w').write('1')
+time.sleep(60)
+PY
+  trap 'kill %1 2>/dev/null || true' EXIT
+  wait_for_file "$HOME/hang" || fail "the hanging server did not start"
+  CODEX_AUTH_USAGE_URL="http://127.0.0.1:$(cat "$HOME/hang")/usage" "$cli" add gamma >/dev/null 2>&1 &
+  pid=$!
+  wait_for_file "$HOME/hang.hit" || fail "add never asked for the usage"
+  pkill -TERM -P "$pid" python3 || true
+  kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid" || true
+  grep -q rt_gamma "$profiles/gamma/auth.json" || fail "the login was not saved"
+  [[ ! -e "$live.pre-add" ]] || fail "an interrupted usage lookup left a stash behind"
+  "$cli" add gamma >/dev/null 2>&1 || fail "the next add was blocked"
+)
+
+test_new_profile_names_cannot_look_like_options() (
+  setup_home_profiles
+  make_login_stub
+  local output
+  cp "$CODEX_HOME/auth.json" "$HOME/incoming"
+  for args in "save --all" "add --all" "rename beta --all" "save -x"; do
+    ! output=$("$cli" $args 2>&1) || fail "accepted: $args"
+    [[ ! -e "$profiles/--all" && ! -e "$profiles/-x" ]] || fail "created a profile from: $args"
+  done
+  [[ -d "$profiles/beta" ]] || fail "a refused rename moved beta"
+)
+
+test_stats_count_a_repeated_report_once() (
+  setup_home_profiles
+  local day="$CODEX_HOME/sessions/2026/06/01"
+  mkdir -p "$day"
+  export CODEX_AUTH_NOW=2026-06-01T12:00:00Z CODEX_AUTH_PRICING_URL=http://127.0.0.1:9/pricing CODEX_AUTH_SESSION_STATS_CACHE_PATH="$HOME/stats.json"
+  report() { printf '{"type":"event_msg","timestamp":"2026-06-01T10:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":%s,"total_tokens":%s},"total_token_usage":%s}}}\n' "$1" "$1" "$2"; }
+  # 100, the same report again, 50 more, then two reports without a running total.
+  { report 100 '{"total_tokens":100}'; report 100 '{"total_tokens":100}'; report 50 '{"total_tokens":150}'; report 7 null; report 7 null; } > "$day/rollout-a.jsonl"
+  "$cli" stats --utc >/dev/null 2>&1 || fail "stats failed"
+  python3 -I -S - "$HOME/stats.json" <<'PY' || fail "a repeated report was counted twice"
+import json, sys
+cache = json.load(open(sys.argv[1]))
+assert [e['total_tokens'] for v in cache['entries'].values() for e in v['events']] == [100, 50, 7, 7], cache
+PY
+  # Figures cached by an older version are counted again.
+  sed -i.bak 's/"cache_schema_version": [0-9]*/"cache_schema_version": 1/; s/"total_tokens": 50/"total_tokens": 999/' "$HOME/stats.json"
+  "$cli" stats --utc >/dev/null 2>&1 || fail "stats failed"
+  ! grep -q 999 "$HOME/stats.json" || fail "kept double counts cached by an older version"
+)
+
+test_usage_error_keeps_the_rotation_error() (
+  setup_home_profiles
+  local usage="$profiles/beta/usage.json"
+  start_home_mock "rt_beta,$beta_access"
+  ! "$cli" refresh-tokens --force beta >/dev/null 2>&1 || fail "the refresh should fail"
+  grep -q '"source": "refresh-tokens"' "$usage" || fail "the failed renewal was not recorded"
+  ! "$cli" refresh beta >/dev/null 2>&1 || fail "the usage lookup should fail"
+  grep -q '"source": "refresh-tokens"' "$usage" || fail "a failed usage lookup hid the failed renewal"
+)
+
+test_active_profile_is_known_after_a_renewal() (
+  setup_home_profiles
+  sed -i.bak 's/rt_alpha/rt_renewed/' "$CODEX_HOME/auth.json"
+  local output
+  output=$("$cli" current 2>&1) || fail "current failed: $output"
+  assert_not_contains "$output" "untracked"
+  assert_contains "$output" "alpha"
+  output=$("$cli" token-status 2>&1) || fail "token-status failed: $output"
+  grep -Eq '^\* *alpha' <<< "$output" || fail "token-status shows no active profile: $output"
+)
+
+test_batches_list_profiles_under_the_lock() (
+  setup_home_profiles
+  local command
+  export CODEX_AUTH_CODEX_BIN=true
+  start_home_mock
+  # Listing the profiles sorts them: note there whether the lock is free.
+  mkdir "$HOME/probe"
+  cat > "$HOME/probe/sort" <<SCRIPT
+#!/bin/bash
+python3 -I -S -c 'import fcntl,sys
+fcntl.flock(open(sys.argv[1],"a"), fcntl.LOCK_EX | fcntl.LOCK_NB); open(sys.argv[2],"a").write("free\n")' "\$CODEX_HOME/accounts/auth.lock" "\$HOME/free" 2>/dev/null 9>&-
+exec $(command -v sort) "\$@"
+SCRIPT
+  chmod +x "$HOME/probe/sort"
+  for command in "refresh-tokens --all" "touch --all"; do
+    PATH="$HOME/probe:$PATH" "$cli" $command >/dev/null 2>&1 || true
+    [[ ! -e "$HOME/free" ]] || fail "$command listed the profiles before taking the lock"
+  done
+)
+
+test_touch_reports_a_renewed_refresh_token() (
+  setup_home_profiles
+  local output
+  export CODEX_AUTH_CODEX_BIN="$HOME/mock-codex"
+  printf '%s\n' '#!/bin/bash' 'sed -i.bak s/rt_beta/rt_only_this/ "$CODEX_HOME/auth.json"' > "$CODEX_AUTH_CODEX_BIN"
+  chmod +x "$CODEX_AUTH_CODEX_BIN"
+  output=$("$cli" touch beta 2>&1) || fail "touch failed: $output"
+  assert_contains "$output" "refresh token changed"
+  assert_not_contains "$output" "did not rotate"
+)
+
 main() {
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
@@ -4417,6 +4682,21 @@ main() {
   test_pasted_callback_stays_private
   test_completion_never_runs_names
   test_cron_schedule_is_not_a_command
+  test_reset_counts_only_real_credits
+  test_touch_all_stops_at_a_login_made_meanwhile
+  test_save_keeps_the_newer_login
+  test_switch_never_saves_a_login_without_tokens
+  test_missing_meta_does_not_lose_renewed_tokens
+  test_meta_of_another_account_does_not_lose_renewed_tokens
+  test_switch_keeps_tokens_renewed_during_it
+  test_refresh_refuses_another_workspace
+  test_interrupted_usage_lookup_after_add_does_not_block_the_next_add
+  test_new_profile_names_cannot_look_like_options
+  test_stats_count_a_repeated_report_once
+  test_usage_error_keeps_the_rotation_error
+  test_active_profile_is_known_after_a_renewal
+  test_batches_list_profiles_under_the_lock
+  test_touch_reports_a_renewed_refresh_token
 }
 
 main "$@"
