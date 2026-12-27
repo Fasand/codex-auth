@@ -2781,7 +2781,7 @@ switch_profile() {
   # matching chain that cannot be saved stops the switch, since overwriting
   # live auth would lose it.
   local outgoing_name="" sync_status=0 saved=""
-  outgoing_name=$(find_live_profile || true)
+  outgoing_name=$(find_live_profile) || [[ $? -eq 1 ]] || die "Could not repair meta.json to identify the live login; not switching"
   if [[ -n "$outgoing_name" ]]; then
     sync_live_auth_to_profile_snapshot "$outgoing_name" 2>/dev/null || sync_status=$?
     [[ $sync_status -ne 2 ]] || die "Could not save the live auth.json to '$outgoing_name'; not switching (live auth left as it is)"
@@ -2927,7 +2927,7 @@ add_profile() {
     [[ ! -e "$stash" && ! -L "$stash" ]] || die "Previous login still at $stash; not starting login"
     ADD_STASH=$stash
     stash_live "$stash" || die "Could not stash $AUTH_FILE before login"
-    outgoing=$(AUTH_FILE="$stash" find_live_profile "$scope" || true)
+    outgoing=$(AUTH_FILE="$stash" find_live_profile "$scope") || [[ $? -eq 1 ]] || die "Could not repair meta.json to identify the previous login; not starting login"
     ADD_OUTGOING=$outgoing
     if [[ -n "$outgoing" ]]; then
       local sync_status=0
@@ -3671,7 +3671,7 @@ ensure_meta() {
 find_live_profile() {
   find_matching_profile && return 0
   [[ -f "$AUTH_FILE" ]] || return 1
-  local marker_name="" name
+  local marker_name="" name missing=1
   [[ -f "$CURRENT_PROFILE_FILE" ]] && marker_name=$(cat "$CURRENT_PROFILE_FILE")
   # The marker first; else the first profile whose account matches.
   while IFS= read -r name; do
@@ -3679,13 +3679,17 @@ find_live_profile() {
     # stops the commands that would overwrite its live tokens.
     [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
     is_homed "$name" && continue
-    ensure_meta "$name" || true
+    [[ -f "$PROFILES_DIR/$name/auth.json" ]] || continue
+    if ! ensure_meta "$name"; then
+      missing=2
+      continue
+    fi
     if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" "${1:-auto}"; then
       printf '%s\n' "$name"
       return 0
     fi
   done < <([[ -z "$marker_name" ]] || printf '%s\n' "$marker_name"; list_profile_names)
-  return 1
+  return "$missing"
 }
 
 # Perform the same OAuth refresh grant the Codex CLI performs when its access
