@@ -128,7 +128,7 @@ Examples:
 bash <(curl -fsSL https://raw.githubusercontent.com/Fasand/codex-auth/main/install.sh)
 ```
 
-Existing installations continue to update in place; you do not need to remove anything first.
+Existing installations update in place. The installer replaces each file only after copying it successfully and installs the executable last. If an update fails, fix the reported problem and retry `codex-auth update`.
 
 ### Automatic update check
 

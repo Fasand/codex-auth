@@ -1994,6 +1994,7 @@ test_failed_install_keeps_executable() (
 test_failed_completion_update_can_retry() (
   local dir stub remote
   dir=$(mktemp -d)
+  dir=$(cd "$dir" && pwd -P)
   stub=$(make_stub_codex_dir)
   remote=$(make_remote_release_fixture 9.9.9)
   echo '# new completion' >> "$remote/completions/codex-auth.bash"

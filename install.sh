@@ -514,13 +514,13 @@ install_file() {
   fi
 }
 
-install_file 0755 "$executable_src" "$bin_dir/codex-auth"
-echo "Installed codex-auth to $bin_dir/codex-auth"
-
 if [[ $skip_completions -eq 0 ]]; then
   install_file 0644 "$completion_src" "$completion_dir/codex-auth"
   echo "Installed Bash completion to $completion_dir/codex-auth"
 fi
+# The executable's version tells update whether it needs to retry.
+install_file 0755 "$executable_src" "$bin_dir/codex-auth"
+echo "Installed codex-auth to $bin_dir/codex-auth"
 
 if [[ ":$PATH:" != *":$bin_dir:"* ]]; then
   echo
