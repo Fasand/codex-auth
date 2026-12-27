@@ -1977,6 +1977,20 @@ test_installer_works_with_nothing_left_to_install() (
   PATH="$stub:$PATH" /bin/bash "$ROOT_DIR/install.sh" --prefix "$(mktemp -d)" --skip-completions >/dev/null || fail "installer failed with every dependency present"
 )
 
+test_failed_install_keeps_executable() (
+  local dir stub
+  dir=$(mktemp -d)
+  stub=$(make_stub_codex_dir)
+  export PATH="$stub:$PATH"
+  bash "$ROOT_DIR/install.sh" --bin-dir "$dir" --skip-completions >/dev/null
+  cp "$dir/codex-auth" "$dir/before"
+  printf '%s\n' '#!/bin/bash' 'echo partial > "${!#}"; exit 1' > "$stub/install"
+  chmod +x "$stub/install"
+  ! bash "$ROOT_DIR/install.sh" --bin-dir "$dir" --skip-completions >/dev/null 2>&1 || fail "ignored partial install"
+  cmp -s "$dir/before" "$dir/codex-auth" || fail "partial install destroyed the executable"
+  [[ -x "$dir/codex-auth" ]] || fail "lost execute permission"
+)
+
 test_update_reuses_a_custom_completion_dir() (
   local dir remote
   dir=$(mktemp -d)
@@ -4685,6 +4699,7 @@ main() {
   test_installer_refuses_colliding_destinations
   test_installer_requires_a_supported_python
   test_installer_works_with_nothing_left_to_install
+  test_failed_install_keeps_executable
   test_update_reuses_a_custom_completion_dir
   test_failed_automatic_update_still_runs_the_command
   test_update_check_stays_quiet_when_stdout_is_piped
