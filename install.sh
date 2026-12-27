@@ -48,22 +48,6 @@ have_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
-use_color() {
-  [[ -n "${NO_COLOR:-}" ]] && return 1
-  [[ "${FORCE_COLOR:-}" == "1" || "${FORCE_COLOR:-}" == "true" || "${FORCE_COLOR:-}" == "always" ]] && return 0
-  [[ -t 1 ]]
-}
-
-paint() {
-  local code=$1
-  local text=$2
-  if use_color; then
-    printf '\033[%sm%s\033[0m' "$code" "$text"
-  else
-    printf '%s' "$text"
-  fi
-}
-
 status_icon() {
   local state=$1
   case "$state" in
@@ -107,20 +91,6 @@ append_unique() {
     [[ "$item" == "$value" ]] && return 0
   done
   eval "${array_name}+=(\"$value\")"
-}
-
-print_section() {
-  local title=$1
-  shift || true
-  echo "$title"
-  if [[ $# -eq 0 ]]; then
-    echo "  (none)"
-    return 0
-  fi
-  local item
-  for item in "$@"; do
-    echo "  - $item"
-  done
 }
 
 array_contains() {
