@@ -4046,10 +4046,7 @@ refresh_tokens_for_profile() {
   elif is_homed "$profile_name" || [[ ! -f "$AUTH_FILE" ]] || auth_is_older "$AUTH_FILE" "$auth_path"; then
     # An older live chain is spent already: never send it.
     status=3
-  elif [[ ! -f "$meta_path" ]] && ! ensure_meta "$profile_name"; then
-    status=1
-    printf "Could not rebuild meta.json for '%s'; nothing rotated\n" "$profile_name" > "$error_file"
-  else
+  elif ensure_meta "$profile_name" || [[ $? -eq 1 ]]; then
     # The rotated chain lands in the snapshot first, then live (SP-2629).
     result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" "$auth_path" "$meta_path" 2>"$error_file") || status=$?
     if [[ $status -eq 0 && "$result" == *'"rotated"'* ]]; then
@@ -4060,6 +4057,9 @@ refresh_tokens_for_profile() {
       sync_live_auth_to_profile_snapshot "$profile_name" snapshot 2>"$error_file" || synced=$?
       [[ $synced -ne 2 ]] || status=1
     fi
+  else
+    status=1
+    printf "Could not rebuild meta.json for '%s'; nothing rotated\n" "$profile_name" > "$error_file"
   fi
   # Only an absent or demonstrably different live login permits snapshot rotation.
   if [[ $status -eq 3 ]]; then

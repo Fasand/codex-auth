@@ -8,7 +8,7 @@ Newest releases go at the top.
 - `switch` checks the displaced login before installing the next one. It rebuilds a missing or damaged snapshot when its metadata identifies the live login. It stops on a late renewal or failed metadata repair and reports where it keeps an unsaved login.
 - `save` refuses to replace a different account's login.
 - Updates replace files only after a complete copy and install the executable last, so a failed completion update can be retried.
-- Scheduled refreshes rebuild missing snapshot metadata and finish interrupted hard-linked home moves before renewing.
+- Scheduled refreshes rebuild missing or damaged snapshot metadata and finish interrupted hard-linked home moves before renewing.
 - A damaged usage cache no longer hides a profile in the switch picker. Usage writes replace the cache in one step.
 - `home --dry-run` leaves other profiles untouched. Bash completion skips unrelated directories.
 - `stats` and `--with-stats` warn on stderr when they skip unreadable session files or cannot save the pricing or session cache.
