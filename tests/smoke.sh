@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.8"
+EXPECTED_VERSION="0.15.9"
 
 # Inside tmux, the pickers would open a real fzf popup instead of the stub.
 unset TMUX TMUX_PANE

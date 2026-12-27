@@ -2,6 +2,10 @@
 
 Newest releases go at the top.
 
+## 0.15.9 - 2026-12-27
+
+- `stats` and `--with-stats` warn on stderr when they skip unreadable session files or cannot save the pricing or session cache.
+
 ## 0.15.8 - 2026-12-26
 
 - `reset` redeems a credit only when the server gives a clear number above zero. Before, a count sent as the text `"0"` passed for a usable credit.

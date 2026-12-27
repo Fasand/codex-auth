@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.15.8"
+APP_VERSION="0.15.9"
 # install.sh records the completion directory here, so update can reuse it.
 INSTALLED_COMPLETION_DIR=""
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
