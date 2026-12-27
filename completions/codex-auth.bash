@@ -3,21 +3,19 @@ _codex_auth_profile_names() {
   local profiles_dir="$codex_home/accounts/profiles"
   local d
   [[ -d "$profiles_dir" ]] || return 0
-  # Disjoint globs (no duplicates under dotglob); hidden dirs only if they hold a
-  # profile. The subshell keeps failglob/nullglob changes out of the user's shell.
+  # Disjoint globs under dotglob; keep failglob changes in the subshell.
   (
     shopt -u failglob 2>/dev/null
     for d in "$profiles_dir"/[!.]* "$profiles_dir"/.[!.]* "$profiles_dir"/..?*; do
       [[ -d "$d" ]] || continue
       case ${1:-} in
         env) [[ -L "$d/auth.json" ]] || continue ;;
-        switch|save|rename|remove|rm|delete) [[ ! -L "$d/auth.json" ]] || continue ;;
+        remove|rm|delete) [[ ! -L "$d" && ! -L "$d/auth.json" && ( -f "$d/auth.json" || -f "$d/meta.json" ) ]] || continue ;;
+        switch|save|rename) [[ -f "$d/auth.json" && ! -L "$d/auth.json" ]] || continue ;;
+        *) [[ -f "$d/auth.json" ]] || continue ;;
       esac
       # compgen -W and the command line both run shell syntax in a name.
       [[ ${d##*/} =~ ^[A-Za-z0-9._-]+$ ]] || continue
-      case ${d##*/} in
-        .*) [[ -f "$d/auth.json" ]] || continue ;;
-      esac
       basename "$d"
     done
   )
