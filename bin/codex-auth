@@ -3663,7 +3663,10 @@ ensure_meta() {
   auth=$(profile_auth_path "$1")
   meta=$(profile_meta_path "$1")
   grep -q '"profileName"' "$meta" 2>/dev/null && live_auth_matches_profile "$auth" "$meta" snapshot && return 0
-  auth_is_usable "$auth" && write_meta_file "$1" "$auth" "$meta" 2>/dev/null
+  # A torn snapshot elsewhere is not a failed metadata write.
+  [[ -r "$auth" ]] || return 2
+  auth_is_usable "$auth" || return 1
+  write_meta_file "$1" "$auth" "$meta" 2>/dev/null || return 2
 }
 
 find_live_profile() {
@@ -3678,10 +3681,10 @@ find_live_profile() {
     [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
     is_homed "$name" && continue
     [[ -f "$PROFILES_DIR/$name/auth.json" ]] || continue
-    if ! ensure_meta "$name"; then
-      missing=2
+    ensure_meta "$name" || {
+      [[ $? -ne 2 ]] || missing=2
       continue
-    fi
+    }
     if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" "${1:-auto}"; then
       printf '%s\n' "$name"
       return 0
