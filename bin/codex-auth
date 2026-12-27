@@ -296,8 +296,7 @@ sys.exit(not (any(pair) or other))
 PY
 }
 
-# Put a copy of $1 at $2 in one step: private from the first byte, and $2 keeps
-# its old content if anything fails. With $3, the copy must be a usable login.
+# Stage a private copy of $1 beside $2. With $3 it must be a usable login.
 # For switch, $4 is the saved outgoing login, if known.
 replace_private() {
   local staged

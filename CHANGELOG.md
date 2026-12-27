@@ -4,6 +4,13 @@ Newest releases go at the top.
 
 ## 0.15.9 - 2026-12-27
 
+- `add` saves the login it actually moved. A failed current-profile marker no longer blocks the next addition.
+- `switch` checks the displaced login before installing the next one. It stops on a late renewal or failed metadata repair and reports where it keeps an unsaved login.
+- `save` refuses to replace a different account's login.
+- Updates replace files only after a complete copy and install the executable last, so a failed completion update can be retried.
+- Scheduled refreshes rebuild missing snapshot metadata and finish interrupted hard-linked home moves before renewing.
+- A damaged usage cache no longer hides a profile in the switch picker. Usage writes replace the cache in one step.
+- `home --dry-run` leaves other profiles untouched. Bash completion skips unrelated directories.
 - `stats` and `--with-stats` warn on stderr when they skip unreadable session files or cannot save the pricing or session cache.
 
 ## 0.15.8 - 2026-12-26
