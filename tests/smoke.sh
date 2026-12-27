@@ -1991,6 +1991,25 @@ test_failed_install_keeps_executable() (
   [[ -x "$dir/codex-auth" ]] || fail "lost execute permission"
 )
 
+test_failed_completion_update_can_retry() (
+  local dir stub remote
+  dir=$(mktemp -d)
+  stub=$(make_stub_codex_dir)
+  remote=$(make_remote_release_fixture 9.9.9)
+  echo '# new completion' >> "$remote/completions/codex-auth.bash"
+  export PATH="$stub:$PATH"
+  bash "$ROOT_DIR/install.sh" --bin-dir "$dir/bin" --completion-dir "$dir/comp" >/dev/null
+  printf '%s\n' '#!/bin/bash' '[[ $2 != 0644 ]] || exit 1' "exec $(command -v install) \"\$@\"" > "$stub/install"
+  chmod +x "$stub/install"
+  export CODEX_AUTH_INSTALL_FROM="file://$remote"
+  ! "$dir/bin/codex-auth" update >/dev/null 2>&1 || fail "ignored completion failure"
+  rm "$stub/install"
+  "$dir/bin/codex-auth" update >/dev/null 2>&1 || fail "retry failed"
+  cmp -s "$remote/completions/codex-auth.bash" "$dir/comp/codex-auth" || fail "retry left stale completion"
+  sed "s|^INSTALLED_COMPLETION_DIR=.*|INSTALLED_COMPLETION_DIR=$dir/comp|" "$remote/bin/codex-auth" > "$dir/expected"
+  cmp "$dir/expected" "$dir/bin/codex-auth" || fail "retry left stale program"
+)
+
 test_update_reuses_a_custom_completion_dir() (
   local dir remote
   dir=$(mktemp -d)
@@ -4754,6 +4773,7 @@ main() {
   test_installer_requires_a_supported_python
   test_installer_works_with_nothing_left_to_install
   test_failed_install_keeps_executable
+  test_failed_completion_update_can_retry
   test_update_reuses_a_custom_completion_dir
   test_failed_automatic_update_still_runs_the_command
   test_update_check_stays_quiet_when_stdout_is_piped
