@@ -4295,15 +4295,18 @@ test_pasted_callback_stays_private() {
 test_completion_never_runs_names() (
   setup_home_profiles
   local words
+  mkdir "$profiles/notes"
+  touch "$profiles/notes/todo"
   mkdir "$profiles/\$(touch pwned)" "$profiles/\`touch pwned\`" "$profiles/two words"
   mkdir "$HOME/stub"
   printf '%s\n' '#!/bin/bash' "echo '# BEGIN codex-auth touch \$(touch pwned)'" "echo '# BEGIN codex-auth touch daily-0830-all'" > "$HOME/stub/crontab"
   chmod +x "$HOME/stub/crontab"
   cd "$HOME"
-  for words in "switch " "touch " "cron run " "cron delete "; do
+  for words in "switch " "remove " "touch " "cron run " "cron delete "; do
     PATH="$HOME/stub:$PATH" /bin/bash -c 'source "$1"; COMP_WORDS=(codex-auth $2 ""); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); _codex_auth_completion; printf "%s\n" "${COMPREPLY[@]}"' \
       _ "$ROOT_DIR/completions/codex-auth.bash" "$words" > "$HOME/offered"
     [[ ! -e pwned ]] || fail "completing '$words' ran a command"
+    ! grep -qx notes "$HOME/offered" || fail "completing '$words' offered notes"
     ! grep -Ev '^[A-Za-z0-9._-]+$' "$HOME/offered" || fail "completing '$words' offered text the shell would run"
     grep -Eq '^(alpha|daily-0830-all)$' "$HOME/offered" || fail "completing '$words' lost the real names"
   done
