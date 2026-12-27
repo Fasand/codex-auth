@@ -2549,10 +2549,12 @@ save_profile() {
   fi
   mv -f "$staged.meta" "$dir/meta.json"
   [[ $renewed -eq 0 ]] || clear_rotation_error "$dir/usage.json"
+  [[ -z "$ADD_STASH" ]] || settle_add_stash "$dir/auth.json"
   # add: the login is safe now, so an interrupt no longer has to roll it back.
   [[ -z "$ADD_INCOMING" ]] || rm -f "$ADD_INCOMING"
   ADD_INCOMING=""
-  write_current_profile_marker "$profile_name"
+  ADD_STASH=""
+  write_current_profile_marker "$profile_name" || die "Saved '$profile_name' but could not write $CURRENT_PROFILE_FILE"
   note "Saved profile '$profile_name'"
 }
 
@@ -2911,6 +2913,19 @@ publish_login() {
   rm -f "$1" || note "Could not remove extra copy at $1"
 }
 
+settle_add_stash() {
+  local saved_auth=$1 kept
+  # Discard the stash only when its login is saved, or was just renewed.
+  if { [[ -n "$ADD_OUTGOING" ]] && cmp -s "$ADD_STASH" "$(profile_auth_path "$ADD_OUTGOING")"; } \
+    || { auth_is_usable "$saved_auth" login && live_auth_matches_profile "$saved_auth" "$ADD_STASH" default; }; then
+    rm -f "$ADD_STASH"
+  elif kept=$(mktemp "$AUTH_FILE.untracked.XXXXXX") && mv -f "$ADD_STASH" "$kept"; then
+    note "Your previous login was not saved as any profile. It is kept at $kept"
+  else
+    note "Your previous login was not saved as any profile. It is kept at $ADD_STASH"
+  fi
+}
+
 add_profile() {
   local profile_name=$1
   local device_auth=${2:-0}  # 0 browser here, 1 device code, paste: browser elsewhere
@@ -3010,22 +3025,7 @@ add_profile() {
     note "Updated home for '$profile_name'"
     return 0
   fi
-  local saved_auth
-  saved_auth=$(profile_auth_path "$profile_name")
   save_profile "$profile_name"
-  # Discard the stash only when its login is saved, or was just renewed.
-  if [[ -n "$stash" ]]; then
-    local kept
-    if { [[ -n "$outgoing" ]] && cmp -s "$stash" "$(profile_auth_path "$outgoing")"; } \
-      || { auth_is_usable "$saved_auth" login && live_auth_matches_profile "$saved_auth" "$stash" default; }; then
-      rm -f "$stash"
-    elif kept=$(mktemp "$AUTH_FILE.untracked.XXXXXX") && mv -f "$stash" "$kept"; then
-      note "Your previous login was not saved as any profile. It is kept at $kept"
-    else
-      note "Your previous login was not saved as any profile. It is kept at $stash"
-    fi
-  fi
-  ADD_STASH=""
   # Last, because it can be slow and interrupted: nothing is left to undo.
   best_effort_refresh_usage "$profile_name"
   render_profile_line "$profile_name" "$profile_name"
