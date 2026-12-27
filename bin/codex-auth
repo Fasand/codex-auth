@@ -4018,6 +4018,11 @@ refresh_tokens_for_profile() {
   [[ -d "$(profile_dir "$profile_name")" ]] || die "Unknown profile '$profile_name'"
   local auth_path meta_path usage_path result status=0 error_file
   auth_path=$(profile_auth_path "$profile_name")
+  # Replacing either hard link now would strand the other on the spent login.
+  if ! is_homed "$profile_name" && [[ "$auth_path" -ef "$HOMES_DIR/$profile_name/auth.json" ]]; then
+    (home_command "$profile_name" >/dev/null) || return 1
+    auth_path=$(profile_auth_path "$profile_name") || return 1
+  fi
   meta_path=$(profile_meta_path "$profile_name")
   usage_path=$(profile_usage_path "$profile_name")
   # One damaged profile must not stop the others in a batch.
