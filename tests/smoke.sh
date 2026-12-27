@@ -4328,6 +4328,19 @@ test_touch_all_stops_at_a_login_made_meanwhile() (
   [[ $(wc -l < "$HOME/runs") -eq 1 ]] || fail "touch --all went on after the conflict"
 )
 
+test_add_saves_the_displaced_login() (
+  setup_home_profiles
+  make_login_stub
+  cp "$profiles/beta/auth.json" "$HOME/incoming"
+  sed 's/rt_alpha/rt_raced/' "$CODEX_HOME/auth.json" > "$HOME/raced"
+  printf '%s\n' '#!/bin/bash' 'if [[ ${!#} == "$CODEX_HOME/auth.json.pre-add" ]]; then /bin/mv "$HOME/raced" "$CODEX_HOME/auth.json"; fi' \
+    'exec /bin/mv "$@"' > "$HOME/mv"
+  chmod +x "$HOME/mv"
+  PATH="$HOME:$PATH" "$cli" add beta >/dev/null 2>&1 || fail "add failed"
+  [[ ! -e "$HOME/raced" ]] || fail "missed the stash move"
+  grep -q rt_raced "$profiles/alpha/auth.json" || fail "add lost the renewal at the stash move"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4699,6 +4712,7 @@ main() {
   test_cron_schedule_is_not_a_command
   test_reset_counts_only_real_credits
   test_touch_all_stops_at_a_login_made_meanwhile
+  test_add_saves_the_displaced_login
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
