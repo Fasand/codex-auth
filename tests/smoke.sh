@@ -4115,6 +4115,14 @@ test_odd_usage_values_do_not_break_the_table() (
   done
 )
 
+assert_cached_totals() {
+  python3 -I -S - "$HOME/stats.json" "$@" <<'PY' || fail "wrong cached token counts"
+import json, sys
+entries = json.load(open(sys.argv[1]))['entries']
+assert [e['total_tokens'] for v in entries.values() for e in v['events']] == list(map(int, sys.argv[2:]))
+PY
+}
+
 test_stats_skip_malformed_records_and_failed_reads() (
   setup_home_profiles
   local output day="$CODEX_HOME/sessions/2026/06/01" good
@@ -4132,11 +4140,7 @@ test_stats_skip_malformed_records_and_failed_reads() (
   # West of UTC, the first instant of year 1 has no local date.
   output=$(TZ=America/New_York "$cli" stats 2>&1) || fail "one malformed record stopped the statistics: $output"
   grep -Eq '1[.,]?2' <<< "$output" || fail "the good record is missing: $output"
-  python3 -I -S - "$HOME/stats.json" <<'PY'
-import json, sys
-entries = json.load(open(sys.argv[1]))['entries']
-assert [e['total_tokens'] for v in entries.values() for e in v['events']] == [1234], entries
-PY
+  assert_cached_totals 1234
   # A file that cannot be read now is not remembered as empty.
   mkdir "$day/rollout-b.jsonl"
   "$cli" stats --utc >/dev/null 2>&1 || fail "an unreadable session stopped the statistics"
@@ -4470,15 +4474,11 @@ test_stats_count_a_repeated_report_once() (
   # 100, the same report again, 50 more, then two reports without a running total.
   { report 100 '{"total_tokens":100}'; report 100 '{"total_tokens":100}'; report 50 '{"total_tokens":150}'; report 7 null; report 7 null; } > "$day/rollout-999.jsonl"
   "$cli" stats --utc >/dev/null 2>&1 || fail "stats failed"
-  python3 -I -S - "$HOME/stats.json" <<'PY' || fail "a repeated report was counted twice"
-import json, sys
-cache = json.load(open(sys.argv[1]))
-assert [e['total_tokens'] for v in cache['entries'].values() for e in v['events']] == [100, 50, 7, 7], cache
-PY
+  assert_cached_totals 100 50 7 7
   # Figures cached by an older version are counted again.
   sed -i.bak 's/"cache_schema_version": [0-9]*/"cache_schema_version": 1/; s/"total_tokens": 50/"total_tokens": 999/' "$HOME/stats.json"
   "$cli" stats --utc >/dev/null 2>&1 || fail "stats failed"
-  ! grep -q 999 "$HOME/stats.json" || fail "kept double counts cached by an older version"
+  assert_cached_totals 100 50 7 7
 )
 
 test_usage_error_keeps_the_rotation_error() (
