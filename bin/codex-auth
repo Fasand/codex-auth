@@ -5393,6 +5393,23 @@ update_self() {
   fi
 }
 
+version_python() {
+  {
+    cat <<'PY'
+import re
+import sys
+
+def parse(value):
+    value = value.strip()
+    if not re.fullmatch(r'\d+(\.\d+)*', value):
+        return None
+    return tuple(int(part) for part in value.split('.'))
+
+PY
+    cat
+  } | python3 -I -S -X utf8 - "$@"
+}
+
 # Print user-facing release notes for every version newer than $1, fetched
 # from $2/RELEASE_NOTES (tab-separated `version<TAB>message` lines). Shown on
 # update and on the update prompt so behavior changes reach users who never
@@ -5406,22 +5423,10 @@ print_release_notes_since() {
   local notes
   notes=$(curl -fsSL --connect-timeout 2 --max-time 4 "$from_base/RELEASE_NOTES" 2>/dev/null) || return 0
   [[ -n "$notes" ]] || return 0
-  CODEX_AUTH_RELEASE_NOTES="$notes" python3 -I -S -X utf8 - "$old_version" <<'PY' >&2 || true
+  CODEX_AUTH_RELEASE_NOTES="$notes" version_python "$old_version" <<'PY' >&2 || true
 import os
-import re
-import sys
 
-old_version = sys.argv[1]
-
-
-def parse(value):
-    value = value.strip()
-    if not re.fullmatch(r'\d+(\.\d+)*', value):
-        return None
-    return tuple(int(part) for part in value.split('.'))
-
-
-old = parse(old_version)
+old = parse(sys.argv[1])
 if old is None:
     raise SystemExit(0)
 
@@ -5442,25 +5447,9 @@ PY
 }
 
 is_newer_version() {
-  python3 -I -S -X utf8 - "$1" "$2" <<'PY'
-import re
-import sys
-
-current, candidate = sys.argv[1:3]
-
-
-def parse(value):
-    value = value.strip()
-    if not re.fullmatch(r'\d+(\.\d+)*', value):
-        return None
-    return tuple(int(part) for part in value.split('.'))
-
-
-cur = parse(current)
-cand = parse(candidate)
-if cur is None or cand is None:
-    raise SystemExit(1)
-raise SystemExit(0 if cand > cur else 1)
+  version_python "$1" "$2" <<'PY'
+cur, cand = map(parse, sys.argv[1:3])
+raise SystemExit(0 if cur is not None and cand is not None and cand > cur else 1)
 PY
 }
 
