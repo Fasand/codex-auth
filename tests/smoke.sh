@@ -4440,6 +4440,20 @@ test_refresh_finishes_linked_home_move() (
   grep -q rotated_rt_beta "$homes/beta/auth.json" || fail "home missed the renewal"
 )
 
+test_switch_ignores_torn_usage_cache() (
+  setup_home_profiles
+  local cache="$profiles/alpha/usage.json"
+  rm -r "$profiles/beta"
+  printf '{"derived":' > "$cache"
+  printf '%s\n' '#!/bin/bash' 'sed -n 2p' > "$HOME/fzf" && chmod +x "$HOME/fzf"
+  CODEX_AUTH_FORCE_FZF=1 PATH="$HOME:$PATH" "$cli" switch >/dev/null 2>&1 || fail "torn usage cache hid the only profile"
+  ln "$cache" "$HOME/previous"
+  start_home_mock
+  "$cli" refresh alpha >/dev/null 2>&1 || fail "usage refresh failed"
+  [[ ! "$cache" -ef "$HOME/previous" ]] || fail "usage refresh truncated the old file"
+  grep -q fetchedAt "$cache" || fail "usage refresh did not publish"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4819,6 +4833,7 @@ main() {
   test_failed_marker_does_not_block_add
   test_cron_repairs_missing_snapshot_meta
   test_refresh_finishes_linked_home_move
+  test_switch_ignores_torn_usage_cache
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
