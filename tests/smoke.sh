@@ -4400,6 +4400,19 @@ test_save_refuses_another_account() (
   cmp "$HOME/live" "$CODEX_HOME/auth.json" || fail "save changed the live login"
 )
 
+test_failed_marker_does_not_block_add() (
+  setup_home_profiles
+  make_login_stub
+  local marker="$CODEX_HOME/accounts/current_profile"
+  sed 's/rt_beta/rt_new/' "$profiles/beta/auth.json" > "$HOME/incoming"
+  rm "$marker" && mkdir "$marker"
+  ! "$cli" add beta >/dev/null 2>&1 || fail "ignored marker failure"
+  cmp "$HOME/incoming" "$profiles/beta/auth.json" || fail "marker failure lost beta"
+  rmdir "$marker"
+  cp "$profiles/alpha/auth.json" "$HOME/incoming"
+  "$cli" add alpha >/dev/null 2>&1 || fail "marker failure blocked next add"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4776,6 +4789,7 @@ main() {
   test_switch_checks_the_displaced_login
   test_failed_meta_repair_stops_switch
   test_save_refuses_another_account
+  test_failed_marker_does_not_block_add
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
