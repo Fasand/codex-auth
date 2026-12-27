@@ -763,13 +763,44 @@ raise SystemExit(1)
 PY
 }
 
+usage_python() {
+  {
+    command -p cat <<'PY'
+import json
+import sys
+from pathlib import Path
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+def read_cache(path):
+    try:
+        return as_dict(json.loads(Path(path).read_text()))
+    except (OSError, ValueError):
+        return {}
+
+def write_cache(path, data):
+    import tempfile
+    handle = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
+    staged = Path(handle.name)
+    try:
+        with handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+PY
+    command -p cat
+  } | "$@"
+}
+
 refresh_usage_python() {
   local auth_path=$1
   local usage_path=$2
   local include_session=${3:-0}
   local session_json=${4:-}
   local profile_name=${5:-}
-  auth_python "$profile_name" "$auth_path" "${6:-}" user "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
+  usage_python auth_python "$profile_name" "$auth_path" "${6:-}" user "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
 import os
 import re
 import urllib.error
@@ -914,14 +945,7 @@ for url in urls:
             if not isinstance(data, dict):
                 raise ValueError('not an object')
             data = with_valid_windows(data)
-            carried_error = None
-            try:
-                previous = json.loads(Path(usage_path).read_text())
-                candidate = previous.get('lastRefreshError') if isinstance(previous, dict) else None
-                if isinstance(candidate, dict) and candidate.get('source') == 'refresh-tokens':
-                    carried_error = candidate
-            except Exception:
-                carried_error = None
+            carried_error = as_dict(read_cache(usage_path).get('lastRefreshError'))
             payload = {
                 'fetchedAt': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 'source': 'live',
@@ -955,9 +979,9 @@ for url in urls:
                                 payload['derived'][key] = value
                 except Exception:
                     pass
-            if carried_error is not None:
+            if carried_error.get('source') == 'refresh-tokens':
                 payload['lastRefreshError'] = carried_error
-            Path(usage_path).write_text(json.dumps(payload, indent=2, sort_keys=True), encoding='utf-8')
+            write_cache(Path(usage_path), payload)
             print(json.dumps(payload))
             raise SystemExit(0)
     except urllib.error.HTTPError as exc:
@@ -992,21 +1016,13 @@ record_profile_refresh_error() {
   local usage_path=$2
   local message=$3
   local source=${4:-usage}
-  python3 -I -S -X utf8 - "$profile_name" "$usage_path" "$message" "$source" <<'PY'
+  usage_python python3 -I -S -X utf8 - "$profile_name" "$usage_path" "$message" "$source" <<'PY'
 import datetime as dt
-import json
 import re
-import sys
-from pathlib import Path
 
 profile_name, usage_path, message, source = sys.argv[1:5]
 path = Path(usage_path)
-try:
-    usage = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-    if not isinstance(usage, dict):
-        usage = {}
-except Exception:
-    usage = {}
+usage = read_cache(path)
 # A failed token renewal stays on record until a renewal works; a failed usage
 # lookup is often only its result.
 previous = usage.get('lastRefreshError')
@@ -1037,7 +1053,7 @@ usage['lastRefreshError'] = {
     'source': source,
 }
 path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(json.dumps(usage, indent=2, sort_keys=True), encoding='utf-8')
+write_cache(path, usage)
 PY
 }
 
@@ -1051,25 +1067,10 @@ profile_display_payload_json() {
   local usage_path=$3
   local active_name=${4:-}
   local use_utc=${5:-0}
-  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" "$state" "$home" <<'PY'
+  usage_python python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" "$state" "$home" <<'PY'
 import datetime as dt
-import json
-import sys
-from pathlib import Path
 
 profile_name, meta_path, usage_path, active_name, use_utc, state, home = sys.argv[1:]
-
-
-def read_cache(path):
-    try:
-        data = json.loads(Path(path).read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def as_dict(value):
-    return value if isinstance(value, dict) else {}
 
 
 def number(value):
@@ -1348,15 +1349,11 @@ profile_switch_row_tsv() {
   local meta_path usage_path
   meta_path=$(profile_meta_path "$profile_name")
   usage_path=$(profile_usage_path "$profile_name")
-  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" <<'PY'
-import json
-import sys
-from pathlib import Path
-
+  usage_python python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" <<'PY'
 profile_name, meta_path, usage_path, active_name = sys.argv[1:5]
-meta = json.loads(Path(meta_path).read_text()) if Path(meta_path).exists() else {}
-usage = json.loads(Path(usage_path).read_text()) if Path(usage_path).exists() else {}
-derived = usage.get('derived') or {}
+meta = read_cache(meta_path)
+usage = read_cache(usage_path)
+derived = as_dict(usage.get('derived'))
 is_active = profile_name == active_name
 
 def ellipsize(value, width):
@@ -1397,7 +1394,7 @@ label2 = (window_label(derived.get('secondary_window_seconds')) or 'wk').ljust(3
 fiveh_col = pct(derived.get('five_hour_remaining_percent'))
 weekly_col = pct(derived.get('weekly_remaining_percent'))
 display = f"{active} {profile_col}  {email_col}  {label1} {fiveh_col}  {label2} {weekly_col}"
-resets = (usage.get('rate_limit_reset_credits') or {}).get('available_count')
+resets = as_dict(usage.get('rate_limit_reset_credits')).get('available_count')
 if resets:
     display += f"  {resets} reset{'s' if resets != 1 else ''} left"
 print(f"{profile_name}	{display}")
@@ -3572,20 +3569,13 @@ sync_live_auth_to_profile_snapshot() {
 
 # Forget a failed token refresh once the profile holds a new login.
 clear_rotation_error() {
-  python3 -I -S -X utf8 - "$1" <<'PY' || true
-import json
-import sys
-from pathlib import Path
-
+  usage_python python3 -I -S -X utf8 - "$1" <<'PY' || true
 path = Path(sys.argv[1])
-try:
-    usage = json.loads(path.read_text())
-except Exception:
-    raise SystemExit(0)
-error = usage.get('lastRefreshError') if isinstance(usage, dict) else None
+usage = read_cache(path)
+error = usage.get('lastRefreshError')
 if isinstance(error, dict) and error.get('source') == 'refresh-tokens':
     del usage['lastRefreshError']
-    path.write_text(json.dumps(usage, indent=2, sort_keys=True), encoding='utf-8')
+    write_cache(path, usage)
 PY
 }
 
