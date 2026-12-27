@@ -251,13 +251,6 @@ PY
   fi
 }
 
-color_output_enabled() {
-  [[ "${CODEX_AUTH_FORCE_COLOR:-0}" == "1" ]] && return 0
-  [[ -n "${NO_COLOR:-}" ]] && return 1
-  [[ "${TERM:-}" == "dumb" ]] && return 1
-  [[ -t 1 ]]
-}
-
 style_color_enabled() {
   [[ "${CODEX_AUTH_FORCE_COLOR:-0}" == "1" ]] && return 0
   [[ -n "${NO_COLOR:-}" ]] && return 1
@@ -1261,38 +1254,22 @@ print(json.dumps(payload))
 PY
 }
 
-render_profile_line() {
-  local profile_name=$1
-  local active_name=${2:-}
-  local use_utc=${3:-0}
-  local meta_path usage_path
-  local payload_json
-  meta_path=$(profile_meta_path "$profile_name")
-  usage_path=$(profile_usage_path "$profile_name")
-  payload_json=$(profile_display_payload_json "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc")
-  python3 -I -S -X utf8 - "$payload_json" <<'PY'
+render_python() {
+  {
+    cat <<'PY'
 import json
 import os
 import re
 import sys
+from pathlib import Path
 
-payload = json.loads(sys.argv[1])
-
-
-def use_color():
-    if os.environ.get('CODEX_AUTH_FORCE_COLOR') == '1':
-        return True
-    if os.environ.get('NO_COLOR'):
-        return False
-    if os.environ.get('TERM') == 'dumb':
-        return False
-    return sys.stdout.isatty()
+color_enabled = os.environ.get('CODEX_AUTH_FORCE_COLOR') == '1' or (
+    not os.environ.get('NO_COLOR') and os.environ.get('TERM') != 'dumb' and sys.stdout.isatty()
+)
 
 
 def paint(text, style_name):
-    if not text:
-        return text
-    if not use_color():
+    if not text or not color_enabled:
         return text
     style = os.environ.get(style_name, '')
     return f"\033[{style}m{text}\033[0m" if style else text
@@ -1310,6 +1287,26 @@ def percent_style(value):
     return paint(value, 'CODEX_AUTH_THEME_PERCENT_BAD_STYLE')
 
 
+def read_rows(path):
+    lines = Path(path).read_text(encoding='utf-8').splitlines()
+    return [json.loads(line.strip()) for line in lines if line.strip()]
+
+PY
+    cat
+  } | python3 -I -S -X utf8 - "$@"
+}
+
+render_profile_line() {
+  local profile_name=$1
+  local active_name=${2:-}
+  local use_utc=${3:-0}
+  local meta_path usage_path
+  local payload_json
+  meta_path=$(profile_meta_path "$profile_name")
+  usage_path=$(profile_usage_path "$profile_name")
+  payload_json=$(profile_display_payload_json "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc")
+  render_python "$payload_json" <<'PY'
+payload = json.loads(sys.argv[1])
 parts = []
 marker = paint('*', 'CODEX_AUTH_THEME_ACTIVE_STYLE') if payload.get('active') else '-'
 profile_style = 'CODEX_AUTH_THEME_ISSUE_STYLE' if payload.get('issue') else 'CODEX_AUTH_THEME_PROFILE_STYLE'
@@ -1533,48 +1530,10 @@ refresh_progress_clear() {
 }
 
 render_profile_table() {
-  local payload_file=$1
-  local color_enabled=0
-  if color_output_enabled; then
-    color_enabled=1
-  fi
-
-  python3 -I -S -X utf8 - "$payload_file" "$color_enabled" <<'PY'
-import json
-import os
-import re
-import sys
-from pathlib import Path
-
-rows = []
-for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
-    line = line.strip()
-    if line:
-        rows.append(json.loads(line))
-
+  render_python "$1" <<'PY'
+rows = read_rows(sys.argv[1])
 if not rows:
     raise SystemExit(0)
-
-color_enabled = sys.argv[2] == '1'
-
-
-def paint(text, style_name):
-    if not text or not color_enabled:
-        return text
-    style = os.environ.get(style_name, '')
-    return f"\033[{style}m{text}\033[0m" if style else text
-
-
-def percent_style(value):
-    match = re.search(r'(\d+)\s*%', value or '')
-    if not match:
-        return value
-    amount = int(match.group(1))
-    if amount >= 67:
-        return paint(value, 'CODEX_AUTH_THEME_PERCENT_OK_STYLE')
-    if amount >= 34:
-        return paint(value, 'CODEX_AUTH_THEME_PERCENT_WARN_STYLE')
-    return paint(value, 'CODEX_AUTH_THEME_PERCENT_BAD_STYLE')
 
 
 def profile_cell(row):
@@ -1690,33 +1649,17 @@ render_session_stats() {
   local focus_period=${3:-30d}
   local daily_limit=${4:-31}
   local force_recompute=${5:-0}
-  python3 -I -S -X utf8 - "$mode" "$SESSIONS_DIR" "$DEFAULT_PRICING_URL" "$DEFAULT_PRICING_CACHE_PATH" "$DEFAULT_PRICING_CACHE_TTL_SECONDS" "$use_utc" "$focus_period" "$daily_limit" "$DEFAULT_SESSION_STATS_CACHE_PATH" "$force_recompute" <<'PY'
+  render_python "$mode" "$SESSIONS_DIR" "$DEFAULT_PRICING_URL" "$DEFAULT_PRICING_CACHE_PATH" "$DEFAULT_PRICING_CACHE_TTL_SECONDS" "$use_utc" "$focus_period" "$daily_limit" "$DEFAULT_SESSION_STATS_CACHE_PATH" "$force_recompute" <<'PY'
 import datetime as dt
 import html
-import json
-import os
-import re
-import sys
 import urllib.request
 from collections import defaultdict
-from pathlib import Path
 
 mode, sessions_dir_arg, pricing_url, pricing_cache_path, pricing_ttl, use_utc, focus_period, daily_limit, session_stats_cache_path, force_recompute = sys.argv[1:11]
 sessions_dir = Path(sessions_dir_arg)
 cache_path = Path(pricing_cache_path)
 stats_cache_path = Path(session_stats_cache_path)
 force_recompute = force_recompute == '1'
-color_enabled = os.environ.get('CODEX_AUTH_FORCE_COLOR') == '1' or (
-    not os.environ.get('NO_COLOR') and os.environ.get('TERM') != 'dumb' and sys.stdout.isatty()
-)
-
-
-def paint(text, style_name):
-    if not text or not color_enabled:
-        return text
-    style = os.environ.get(style_name, '')
-    return f"\033[{style}m{text}\033[0m" if style else text
-
 
 def parse_dt(value):
     if value in (None, '', [], {}):
@@ -4561,34 +4504,8 @@ PY
 }
 
 render_cron_jobs_table() {
-  local jobs_file=$1
-  local color_enabled=0
-  if color_output_enabled; then
-    color_enabled=1
-  fi
-
-  python3 -I -S -X utf8 - "$jobs_file" "$color_enabled" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-
-rows = []
-for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
-    line = line.strip()
-    if line:
-        rows.append(json.loads(line))
-
-color_enabled = sys.argv[2] == '1'
-
-
-def paint(text, style_name):
-    if not text or not color_enabled:
-        return text
-    style = os.environ.get(style_name, '')
-    return f"\033[{style}m{text}\033[0m" if style else text
-
-
+  render_python "$1" <<'PY'
+rows = read_rows(sys.argv[1])
 if not rows:
     print("No codex-auth touch cron jobs found.")
     print("Run: codex-auth cron setup")
