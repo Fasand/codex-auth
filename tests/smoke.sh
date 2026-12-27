@@ -4341,6 +4341,26 @@ test_add_saves_the_displaced_login() (
   grep -q rt_raced "$profiles/alpha/auth.json" || fail "add lost the renewal at the stash move"
 )
 
+test_switch_checks_the_displaced_login() (
+  setup_home_profiles
+  local output
+  sed 's/rt_alpha/rt_late/' "$CODEX_HOME/auth.json" > "$HOME/raced"
+  cat > "$HOME/mv" <<'SCRIPT'
+#!/bin/bash
+if [[ -f "$HOME/raced" && ( $1 == "$CODEX_HOME/auth.json" || ${!#} == "$CODEX_HOME/auth.json" ) ]]; then
+  /bin/mv "$HOME/raced" "$CODEX_HOME/auth.json"
+fi
+exec /bin/mv "$@"
+SCRIPT
+  chmod +x "$HOME/mv"
+  ! output=$(PATH="$HOME:$PATH" "$cli" switch beta 2>&1) || fail "switch overwrote the last-moment renewal"
+  [[ ! -e "$HOME/raced" ]] || fail "missed the final move"
+  assert_contains "$output" "again"
+  grep -q rt_late "$CODEX_HOME/auth.json" || fail "lost the displaced login"
+  cmp -s "$profiles/beta/auth.json" "$CODEX_HOME/auth.json" && fail "replaced the live login"
+  [[ $(cat "$CODEX_HOME/accounts/current_profile") == alpha ]] || fail "changed marker"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4713,6 +4733,7 @@ main() {
   test_reset_counts_only_real_credits
   test_touch_all_stops_at_a_login_made_meanwhile
   test_add_saves_the_displaced_login
+  test_switch_checks_the_displaced_login
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
