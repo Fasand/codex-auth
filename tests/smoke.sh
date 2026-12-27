@@ -4361,6 +4361,19 @@ SCRIPT
   [[ $(cat "$CODEX_HOME/accounts/current_profile") == alpha ]] || fail "changed marker"
 )
 
+test_failed_meta_repair_stops_switch() (
+  setup_home_profiles
+  local output
+  sed 's/rt_alpha/rt_renewed/' "$profiles/alpha/auth.json" > "$CODEX_HOME/auth.json"
+  rm "$profiles/alpha/meta.json"
+  printf '%s\n' '#!/bin/bash' '[[ $1 != */alpha/meta.json.tmp.* ]] || exit 1' 'exec /usr/bin/mktemp "$@"' > "$HOME/mktemp"
+  chmod +x "$HOME/mktemp"
+  ! output=$(PATH="$HOME:$PATH" "$cli" switch beta 2>&1) || fail "switch continued after metadata repair failed"
+  assert_contains "$output" "meta.json"
+  grep -q rt_renewed "$CODEX_HOME/auth.json" || fail "failed repair displaced the renewal"
+  [[ $(cat "$CODEX_HOME/accounts/current_profile") == alpha ]] || fail "changed marker"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4734,6 +4747,7 @@ main() {
   test_touch_all_stops_at_a_login_made_meanwhile
   test_add_saves_the_displaced_login
   test_switch_checks_the_displaced_login
+  test_failed_meta_repair_stops_switch
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
