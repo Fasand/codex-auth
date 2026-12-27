@@ -2752,7 +2752,9 @@ PY
   note "  Keep tokens fresh automatically:  codex-auth cron setup"
 }
 
-switch_live() {
+switch_live() (
+  # Finish publication or rollback before the parent handles an interrupt.
+  trap '' INT TERM
   local staged=$1 saved=$2 displaced=""
   if [[ -f "$AUTH_FILE" ]]; then
     displaced=$(mktemp "$AUTH_FILE.untracked.XXXXXX") || return 1
@@ -2770,7 +2772,7 @@ switch_live() {
   fi
   [[ -z "$displaced" ]] || publish_login "$displaced" || note "Previous login kept at $displaced"
   return 1
-}
+)
 
 switch_profile() {
   ensure_dirs
