@@ -503,11 +503,22 @@ if [[ $skip_completions -eq 0 ]]; then
     awk '/^INSTALLED_COMPLETION_DIR=/ { print ENVIRON["LINE"]; next } { print }' "$executable_src" > "$executable_src.new"
   mv "$executable_src.new" "$executable_src"
 fi
-install -m 0755 "$executable_src" "$bin_dir/codex-auth"
+
+# A short copy must not truncate the working installation.
+install_file() {
+  local staged
+  staged=$(mktemp "$3.tmp.XXXXXX") || return 1
+  if ! install -m "$1" "$2" "$staged" || ! mv -f "$staged" "$3"; then
+    rm -f "$staged"
+    return 1
+  fi
+}
+
+install_file 0755 "$executable_src" "$bin_dir/codex-auth"
 echo "Installed codex-auth to $bin_dir/codex-auth"
 
 if [[ $skip_completions -eq 0 ]]; then
-  install -m 0644 "$completion_src" "$completion_dir/codex-auth"
+  install_file 0644 "$completion_src" "$completion_dir/codex-auth"
   echo "Installed Bash completion to $completion_dir/codex-auth"
 fi
 
