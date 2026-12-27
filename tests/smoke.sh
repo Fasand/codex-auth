@@ -4488,6 +4488,22 @@ test_home_preview_never_repairs_other_profiles() (
   [[ ! -e "$profiles/alpha/meta.json" ]] || fail "preview wrote metadata"
 )
 
+test_switch_interrupt_after_displacement() (
+  setup_home_profiles
+  sed 's/rt_alpha/rt_interrupted/' "$CODEX_HOME/auth.json" > "$HOME/raced"
+  cat > "$HOME/mv" <<'SCRIPT'
+#!/bin/bash
+if [[ $1 == "$CODEX_HOME/auth.json" ]]; then
+  /bin/mv "$HOME/raced" "$1" && /bin/mv "$@" && kill -TERM "$PPID"
+else
+  exec /bin/mv "$@"
+fi
+SCRIPT
+  chmod +x "$HOME/mv"
+  ! PATH="$HOME:$PATH" "$cli" switch beta >/dev/null 2>&1 || fail "ignored renewal"
+  grep -qs rt_interrupted "$CODEX_HOME/auth.json" || fail "interrupted switch stranded the displaced login"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4870,6 +4886,7 @@ main() {
   test_refresh_finishes_linked_home_move
   test_switch_ignores_torn_usage_cache
   test_home_preview_never_repairs_other_profiles
+  test_switch_interrupt_after_displacement
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
