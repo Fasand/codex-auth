@@ -4449,17 +4449,21 @@ test_failed_marker_does_not_block_add() (
   "$cli" add alpha >/dev/null 2>&1 || fail "marker failure blocked next add"
 )
 
-test_cron_repairs_missing_snapshot_meta() (
+test_cron_repairs_snapshot_meta() (
   setup_home_profiles
-  local run failures=0
+  local damage meta="$profiles/alpha/meta.json"
   export MOCK_ROTATED_ID="$(make_jwt alpha@example.com sub_alpha 1900000000)" CODEX_AUTH_NOW=1900000001
   start_home_mock
-  rm "$profiles/alpha/meta.json"
-  for run in 1 2; do
-    "$cli" cron run scheduled alpha >/dev/null 2>&1 || failures=$((failures+1))
+  for damage in missing empty torn; do
+    case $damage in
+      missing) rm "$meta" ;;
+      empty) : > "$meta" ;;
+      torn) printf '{"profileName":' > "$meta" ;;
+    esac
+    "$cli" cron run scheduled alpha >/dev/null 2>&1 || fail "scheduled refresh failed with $damage meta.json"
+    grep -q acct_alpha "$meta" || fail "did not repair $damage meta.json"
   done
-  [[ $failures == 0 ]] || fail "$failures scheduled refreshes failed after metadata loss"
-  grep -q rotated_rotated_rt_alpha "$profiles/alpha/auth.json" || fail "did not renew twice"
+  grep -q rotated_rotated_rotated_rt_alpha "$profiles/alpha/auth.json" || fail "did not renew three times"
   cmp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "scheduled renewal diverged"
 )
 
@@ -4896,7 +4900,7 @@ main() {
   test_failed_meta_repair_stops_switch
   test_save_refuses_another_account
   test_failed_marker_does_not_block_add
-  test_cron_repairs_missing_snapshot_meta
+  test_cron_repairs_snapshot_meta
   test_refresh_finishes_linked_home_move
   test_switch_ignores_torn_usage_cache
   test_home_preview_never_repairs_other_profiles
