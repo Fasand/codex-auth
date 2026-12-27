@@ -675,7 +675,6 @@ latest_session_snapshot_json() {
   python3 -I -S -X utf8 - "$sessions_dir" <<'PY'
 import datetime as dt
 import json
-import math
 import os
 import sys
 from pathlib import Path
