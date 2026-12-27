@@ -4468,7 +4468,7 @@ test_stats_count_a_repeated_report_once() (
   export CODEX_AUTH_NOW=2026-06-01T12:00:00Z CODEX_AUTH_PRICING_URL=http://127.0.0.1:9/pricing CODEX_AUTH_SESSION_STATS_CACHE_PATH="$HOME/stats.json"
   report() { printf '{"type":"event_msg","timestamp":"2026-06-01T10:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":%s,"total_tokens":%s},"total_token_usage":%s}}}\n' "$1" "$1" "$2"; }
   # 100, the same report again, 50 more, then two reports without a running total.
-  { report 100 '{"total_tokens":100}'; report 100 '{"total_tokens":100}'; report 50 '{"total_tokens":150}'; report 7 null; report 7 null; } > "$day/rollout-a.jsonl"
+  { report 100 '{"total_tokens":100}'; report 100 '{"total_tokens":100}'; report 50 '{"total_tokens":150}'; report 7 null; report 7 null; } > "$day/rollout-999.jsonl"
   "$cli" stats --utc >/dev/null 2>&1 || fail "stats failed"
   python3 -I -S - "$HOME/stats.json" <<'PY' || fail "a repeated report was counted twice"
 import json, sys
