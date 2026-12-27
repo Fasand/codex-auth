@@ -4142,8 +4142,9 @@ test_stats_skip_malformed_records_and_failed_reads() (
   grep -Eq '1[.,]?2' <<< "$output" || fail "the good record is missing: $output"
   assert_cached_totals 1234
   # A file that cannot be read now is not remembered as empty.
-  mkdir "$day/rollout-b.jsonl"
-  "$cli" stats --utc >/dev/null 2>&1 || fail "an unreadable session stopped the statistics"
+  mkdir "$day/rollout-b.jsonl" "$day/rollout-b2.jsonl"
+  output=$("$cli" stats --utc 2>&1 >/dev/null) || fail "an unreadable session stopped the statistics"
+  [[ "$output" == "Warning: skipped 2 unreadable session files; statistics may be incomplete." ]] || fail "missing or noisy session read warning"
   ! grep -q rollout-b "$HOME/stats.json" || fail "cached a failed read as an empty session"
 )
 
