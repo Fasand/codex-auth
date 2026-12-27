@@ -497,6 +497,14 @@ def matching_keys(left, right):
         sys.exit(mismatch)
     return common
 
+def identity_pair(pair):
+    id_claims = jwt_claims(pair.get('id_token'))
+    access_claims = jwt_claims(pair.get('access_token'))
+    identity = user_claims(id_claims)
+    bearer = user_claims(access_claims)
+    linked = matching_keys(identity, bearer)
+    return id_claims, access_claims, bearer, linked, {**identity, **bearer}
+
 if expected:
     if scope == 'snapshot' and not tokens and obj.get('OPENAI_API_KEY'):
         sys.exit(3)  # An API key is another credential, not an unclear login.
@@ -506,6 +514,10 @@ if expected:
         sys.exit(mismatch)
     if not isinstance(meta, dict):
         sys.exit(mismatch)
+    if scope == 'preview':
+        held = meta.get('tokens') or {}
+        meta = {**identity_pair(held)[-1], 'accountId': held.get('account_id')}
+        scope = 'auto'
     account = tokens.get('account_id')
     if scope == 'default':
         previous = meta.get('tokens') or {}
@@ -529,12 +541,7 @@ def names_user(saved_tokens):
     return any(user_claims(jwt_claims(saved_tokens.get(k))) for k in ('id_token', 'access_token'))
 
 def checked_claims(tokens):
-    id_claims = jwt_claims(tokens.get('id_token'))
-    access_claims = jwt_claims(tokens.get('access_token'))
-    identity = user_claims(id_claims)
-    bearer = user_claims(access_claims)
-    linked = matching_keys(identity, bearer)
-    user = {**identity, **bearer}
+    id_claims, access_claims, bearer, linked, user = identity_pair(tokens)
     if not expected:
         return id_claims, access_claims, user
     if scope == 'default':
@@ -2334,7 +2341,7 @@ home_command() {
     if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" maybe; }; then
       die "Profile '$name' is active; switch to another snapshot before moving it"
     fi
-    if other=$(login_saved_as_other "$name" "$auth"); then
+    if other=$(login_saved_as_other "$name" "$auth" "$dry"); then
       die "This login is also saved as '$other'; resolve the duplicate before moving '$name'"
     fi
   done
@@ -3632,13 +3639,14 @@ refuse_legacy_marker() {
 # account). Two names for one login share one single-use refresh token, so
 # bulk rotation spends it twice and kills one of them (SP-2644).
 login_saved_as_other() {
-  local name=$1 auth=${2:-$AUTH_FILE} other
+  local name=$1 auth=${2:-$AUTH_FILE} other path
   [[ -f "$auth" ]] || return 1
   while IFS= read -r other; do
-    [[ "$other" != "$name" && -f "$(profile_auth_path "$other")" ]] || continue
-    ensure_meta "$other" || true
-    if cmp -s "$auth" "$(profile_auth_path "$other")" \
-      || live_auth_matches_profile "$auth" "$(profile_meta_path "$other")"; then
+    path=$(profile_auth_path "$other") || continue
+    [[ "$other" != "$name" && -f "$path" ]] || continue
+    [[ ${3:-0} == 1 ]] || ensure_meta "$other" || true
+    if cmp -s "$auth" "$path" || live_auth_matches_profile "$auth" "$(profile_meta_path "$other")" \
+      || { [[ ${3:-0} == 1 ]] && ! is_homed "$other" && live_auth_matches_profile "$auth" "$path" preview; }; then
       printf '%s\n' "$other"
       return 0
     fi
