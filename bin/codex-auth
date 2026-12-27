@@ -1847,12 +1847,12 @@ def load_cached_pricing():
         return None
 
 
-def write_cached_pricing(data):
+def write_cache(path, data, name):
     try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding='utf-8')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding='utf-8')
     except Exception:
-        pass
+        print(f"Warning: could not write {name} cache.", file=sys.stderr)
 
 
 def fetch_pricing():
@@ -1885,7 +1885,7 @@ def get_pricing():
         return cached, 'fresh-cache', None
     try:
         fresh = fetch_pricing()
-        write_cached_pricing(fresh)
+        write_cache(cache_path, fresh, 'pricing')
         return fresh, 'live-fetch', None
     except Exception as exc:
         if cached:
@@ -1916,20 +1916,6 @@ def load_session_stats_cache():
     if not isinstance(entries, dict):
         return {'entries': {}}
     return cached
-
-
-def write_session_stats_cache(entries):
-    try:
-        stats_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            'cache_schema_version': 2,
-            'generated_at': now_utc.strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'sessions_dir': str(sessions_dir),
-            'entries': entries,
-        }
-        stats_cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding='utf-8')
-    except Exception:
-        pass
 
 
 def raw_event_to_runtime(raw):
@@ -2052,7 +2038,12 @@ def iter_events():
         noun = 'file' if skipped == 1 else 'files'
         print(f"Warning: skipped {skipped} unreadable session {noun}; statistics may be incomplete.", file=sys.stderr)
     if force_recompute or cache_stats['parsed_files'] > 0 or set(next_entries.keys()) != set(cached_entries.keys()):
-        write_session_stats_cache(next_entries)
+        write_cache(stats_cache_path, {
+            'cache_schema_version': 2,
+            'generated_at': now_utc.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'sessions_dir': str(sessions_dir),
+            'entries': next_entries,
+        }, 'session-stats')
     return events
 
 
