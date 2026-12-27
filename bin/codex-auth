@@ -2519,25 +2519,33 @@ save_profile() {
   local dir staged
   dir=$(profile_dir "$profile_name")
   mkdir -p "$dir"
-  local renewed=0
-  cmp -s "$AUTH_FILE" "$dir/auth.json" || renewed=1
-  # An older login of the same account is spent already. A sign-in by add is new.
-  if [[ $renewed -eq 1 && -z "$ADD_INCOMING" ]] && ensure_meta "$profile_name" \
-    && live_auth_matches_profile "$AUTH_FILE" "$dir/meta.json"; then
-    local older=0
-    auth_is_older "$AUTH_FILE" "$dir/auth.json" || older=$?
-    [[ $older -ne 0 ]] || die "'$profile_name' already holds a newer login than $AUTH_FILE; nothing changed. To use it: codex-auth switch $profile_name"
-    [[ $older -ne 2 ]] || replace_private "$dir/auth.json" "$dir/auth.json.replaced" \
-      || die "Could not keep the earlier login of '$profile_name'; nothing changed"
-  fi
   # Check one private copy and describe it before it replaces the old snapshot.
   staged=$(mktemp "$dir/auth.json.tmp.XXXXXX") || die "Could not write to $dir"
-  if ! { cp "$AUTH_FILE" "$staged" && auth_is_usable "$staged" \
-      && write_meta_file "$profile_name" "$staged" "$staged.meta" \
-      && mv -f "$staged" "$dir/auth.json"; }; then
+  local renewed=0 older=0 error="" kind=any
+  [[ -z "$ADD_INCOMING" ]] || kind=login
+  if cp "$AUTH_FILE" "$staged" && auth_is_usable "$staged" "$kind"; then
+    cmp -s "$staged" "$dir/auth.json" || renewed=1
+    if [[ -e "$dir/auth.json" && ! -r "$dir/auth.json" ]]; then
+      error="Cannot read the existing login of '$profile_name'; nothing changed"
+    elif [[ $renewed -eq 1 || -n "$ADD_INCOMING" ]] && auth_is_usable "$dir/auth.json"; then
+      if ! ensure_meta "$profile_name" || ! live_auth_matches_profile "$staged" "$dir/meta.json" snapshot; then
+        error="Could not verify the login or you signed in with a different account than '$profile_name'; '$profile_name' unchanged"
+      elif [[ -z "$ADD_INCOMING" ]]; then
+        auth_is_older "$staged" "$dir/auth.json" || older=$?
+        if [[ $older -eq 0 ]]; then
+          error="'$profile_name' already holds a newer login than $AUTH_FILE; nothing changed. To use it: codex-auth switch $profile_name"
+        elif [[ $older -eq 2 ]] && ! replace_private "$dir/auth.json" "$dir/auth.json.replaced"; then
+          error="Could not keep the earlier login of '$profile_name'; nothing changed"
+        fi
+      fi
+    fi
+  else
+    error="Could not save $AUTH_FILE as '$profile_name': not a readable login"
+  fi
+  if [[ -n "$error" ]] || ! write_meta_file "$profile_name" "$staged" "$staged.meta" || ! mv -f "$staged" "$dir/auth.json"; then
     rm -f "$staged" "$staged.meta"
     rmdir "$dir" 2>/dev/null || true
-    die "Could not save $AUTH_FILE as '$profile_name': not a readable login, or the disk refused it; nothing changed"
+    die "${error:-Could not save $AUTH_FILE as '$profile_name': the disk refused it; nothing changed}"
   fi
   mv -f "$staged.meta" "$dir/meta.json"
   [[ $renewed -eq 0 ]] || clear_rotation_error "$dir/usage.json"
@@ -3002,16 +3010,8 @@ add_profile() {
     note "Updated home for '$profile_name'"
     return 0
   fi
-  # Never let a sign-in with the wrong account replace a saved one. A damaged
-  # snapshot has nothing to lose, so add may repair it.
-  local saved_auth saved_meta
+  local saved_auth
   saved_auth=$(profile_auth_path "$profile_name")
-  saved_meta=$(profile_meta_path "$profile_name")
-  if auth_is_usable "$saved_auth"; then
-    ensure_meta "$profile_name" || true
-    live_auth_matches_profile "$AUTH_FILE" "$saved_meta" snapshot \
-      || die "You signed in with a different account than '$profile_name'; '$profile_name' unchanged. To reuse the name, first run: codex-auth remove $profile_name"
-  fi
   save_profile "$profile_name"
   # Discard the stash only when its login is saved, or was just renewed.
   if [[ -n "$stash" ]]; then
