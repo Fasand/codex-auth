@@ -4039,6 +4039,9 @@ refresh_tokens_for_profile() {
   elif is_homed "$profile_name" || [[ ! -f "$AUTH_FILE" ]] || auth_is_older "$AUTH_FILE" "$auth_path"; then
     # An older live chain is spent already: never send it.
     status=3
+  elif [[ ! -f "$meta_path" ]] && ! ensure_meta "$profile_name"; then
+    status=1
+    printf "Could not rebuild meta.json for '%s'; nothing rotated\n" "$profile_name" > "$error_file"
   else
     # The rotated chain lands in the snapshot first, then live (SP-2629).
     result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" "$auth_path" "$meta_path" 2>"$error_file") || status=$?
