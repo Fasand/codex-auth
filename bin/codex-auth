@@ -1964,11 +1964,7 @@ def parse_events_from_path(path):
     current_model = None
     running_total = None
     session_id = str(path)
-    try:
-        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
-    except OSError:
-        return None  # not an empty session: try again next time
-    for line in lines:
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
         try:
             obj = json.loads(line)
         except Exception:
@@ -2023,10 +2019,12 @@ def iter_events():
     cached_entries = cache.get('entries', {})
     next_entries = {}
     events = []
+    skipped = 0
     for path in sorted(sessions_dir.glob('**/rollout-*.jsonl')):
         try:
             stat = path.stat()
-        except Exception:
+        except OSError:
+            skipped += 1
             continue
         key = cache_key(path)
         entry = cached_entries.get(key) if isinstance(cached_entries, dict) else None
@@ -2035,9 +2033,11 @@ def iter_events():
             raw_events = entry.get('events') or []
             cache_stats['reused_files'] += 1
         else:
-            raw_events = parse_events_from_path(path)
-            if raw_events is None:
-                continue
+            try:
+                raw_events = parse_events_from_path(path)
+            except OSError:
+                skipped += 1
+                continue  # not an empty session: try again next time
             cache_stats['parsed_files'] += 1
         next_entries[key] = {
             'size': stat.st_size,
@@ -2048,6 +2048,9 @@ def iter_events():
             event = raw_event_to_runtime(raw)
             if event is not None:
                 events.append(event)
+    if skipped:
+        noun = 'file' if skipped == 1 else 'files'
+        print(f"Warning: skipped {skipped} unreadable session {noun}; statistics may be incomplete.", file=sys.stderr)
     if force_recompute or cache_stats['parsed_files'] > 0 or set(next_entries.keys()) != set(cached_entries.keys()):
         write_session_stats_cache(next_entries)
     return events
