@@ -4398,6 +4398,19 @@ SCRIPT
   [[ $(cat "$CODEX_HOME/accounts/current_profile") == alpha ]] || fail "changed marker"
 )
 
+test_switch_rebuilds_damaged_snapshot() (
+  setup_home_profiles
+  local damage auth="$profiles/alpha/auth.json"
+  cp "$CODEX_HOME/auth.json" "$HOME/live"
+  for damage in missing torn; do
+    if [[ $damage == missing ]]; then rm "$auth"; else printf '{"tok' > "$auth"; fi
+    "$cli" switch beta >/dev/null 2>&1 || fail "switch failed with $damage snapshot"
+    cmp -s "$HOME/live" "$auth" || fail "switch did not rebuild $damage snapshot from live login"
+    "$cli" switch alpha >/dev/null 2>&1 || fail "could not switch back after $damage snapshot"
+    cmp -s "$HOME/live" "$CODEX_HOME/auth.json" || fail "restored a different login"
+  done
+)
+
 test_failed_meta_repair_stops_switch() (
   setup_home_profiles
   local output
@@ -4879,6 +4892,7 @@ main() {
   test_touch_all_stops_at_a_login_made_meanwhile
   test_add_saves_the_displaced_login
   test_switch_checks_the_displaced_login
+  test_switch_rebuilds_damaged_snapshot
   test_failed_meta_repair_stops_switch
   test_save_refuses_another_account
   test_failed_marker_does_not_block_add
