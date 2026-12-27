@@ -298,14 +298,17 @@ PY
 
 # Put a copy of $1 at $2 in one step: private from the first byte, and $2 keeps
 # its old content if anything fails. With $3, the copy must be a usable login.
-# With $4, $2 must still hold what $4 holds: Codex does not take our lock.
+# For switch, $4 is the saved outgoing login, if known.
 replace_private() {
   local staged
   [[ ! -d "$2" ]] || return 1
   staged=$(mktemp "$2.tmp.XXXXXX") || return 1
-  if cp "$1" "$staged" && { [[ -z "${3:-}" ]] || auth_is_usable "$staged"; } \
-    && { [[ -z "${4:-}" ]] || cmp -s "$2" "$4"; } && mv -f "$staged" "$2"; then
-    return 0
+  if cp "$1" "$staged"; then
+    if [[ -z "${3:-}" ]]; then
+      mv -f "$staged" "$2" && return 0
+    elif auth_is_usable "$staged" && switch_live "$staged" "$4"; then
+      return 0
+    fi
   fi
   rm -f "$staged"
   return 1
@@ -2735,6 +2738,26 @@ PY
   note "  Keep tokens fresh automatically:  codex-auth cron setup"
 }
 
+switch_live() {
+  local staged=$1 saved=$2 displaced=""
+  if [[ -f "$AUTH_FILE" ]]; then
+    displaced=$(mktemp "$AUTH_FILE.untracked.XXXXXX") || return 1
+    if ! stash_live "$displaced"; then
+      [[ -e "$AUTH_FILE" ]] || publish_login "$displaced" || note "Could not restore $displaced"
+      note "Could not move the live login safely; check $displaced"
+      return 1
+    fi
+  fi
+  if { [[ -z "$saved" ]] || cmp -s "$displaced" "$saved"; } && publish_login "$staged"; then
+    if [[ -n "$displaced" ]]; then
+      [[ -n "$saved" ]] && cmp -s "$displaced" "$saved" && rm -f "$displaced" || note "Previous login kept at $displaced"
+    fi
+    return 0
+  fi
+  [[ -z "$displaced" ]] || publish_login "$displaced" || note "Previous login kept at $displaced"
+  return 1
+}
+
 switch_profile() {
   ensure_dirs
   local target=${1:-}
@@ -2754,7 +2777,7 @@ switch_profile() {
   refuse_legacy_marker
   # Pre-switch: save live auth.json back to the profile it belongs to, found
   # by account identity (the marker can be missing or wrong). Live auth that
-  # matches no profile (a manual codex login) is left unsaved, as before; a
+  # matches no profile (a manual codex login) is kept separately; a
   # matching chain that cannot be saved stops the switch, since overwriting
   # live auth would lose it.
   local outgoing_name="" sync_status=0 saved=""
@@ -2876,7 +2899,8 @@ stash_live() {
 }
 
 publish_login() {
-  [[ ! -d "$AUTH_FILE" ]] && ln "$1" "$AUTH_FILE" && rm -f "$1"
+  [[ ! -d "$AUTH_FILE" ]] && ln "$1" "$AUTH_FILE" || return 1
+  rm -f "$1" || note "Could not remove extra copy at $1"
 }
 
 add_profile() {
