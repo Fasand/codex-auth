@@ -3269,6 +3269,18 @@ test_refresh_with_stats_flag_includes_session_footer() {
   trap - RETURN
 }
 
+test_stats_warn_on_cache_write_failure() (
+  local cache=$1 warning
+  CODEX_HOME=$(mktemp -d)
+  export CODEX_HOME
+  export CODEX_AUTH_PRICING_URL="file://$CODEX_HOME/prices"
+  write_pricing_fixture "$CODEX_HOME/prices"
+  write_rollout_fixture "$CODEX_HOME" "2026/04/12" "rollout-a" "2026-04-12T08:05:00Z" "gpt-5.4" 1000 200 100 40 1100
+  mkdir -p "$CODEX_HOME/accounts/$cache-cache.json"
+  warning=$(/bin/bash "$ROOT_DIR/bin/codex-auth" stats 2>&1 >/dev/null) || fail "failed $cache cache write stopped stats"
+  [[ "$warning" == "Warning: could not write $cache cache." ]] || fail "missing or noisy $cache cache warning"
+)
+
 test_stats_reports_overview_daily_and_model_breakdown() {
   local home_dir pricing_file output
   home_dir=$(mktemp -d)
@@ -4644,6 +4656,8 @@ main() {
   test_list_skips_session_stats_by_default_and_with_stats_opts_in
   test_refresh_with_stats_flag_includes_session_footer
   test_stats_reports_overview_daily_and_model_breakdown
+  test_stats_warn_on_cache_write_failure pricing
+  test_stats_warn_on_cache_write_failure session-stats
   test_statistics_alias_and_all_period_cap_daily_rows
   test_stats_assigns_each_day_with_that_dates_own_utc_offset
   test_dot_prefixed_profiles_are_listed_and_dot_names_refused
