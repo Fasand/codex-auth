@@ -4474,6 +4474,17 @@ test_switch_ignores_torn_usage_cache() (
   grep -q fetchedAt "$cache" || fail "usage refresh did not publish"
 )
 
+test_home_preview_never_repairs_other_profiles() (
+  setup_home_profiles
+  rm "$profiles/alpha/meta.json"
+  cp -R "$profiles" "$HOME/before"
+  "$cli" home beta --dry-run >/dev/null || fail "preview failed"
+  diff -r "$HOME/before" "$profiles" >/dev/null || fail "preview changed other profiles"
+  sed 's/rt_beta/rt_dup/' "$profiles/beta/auth.json" > "$profiles/alpha/auth.json"
+  ! "$cli" home beta --dry-run >/dev/null 2>&1 || fail "preview missed a duplicate without metadata"
+  [[ ! -e "$profiles/alpha/meta.json" ]] || fail "preview wrote metadata"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4855,6 +4866,7 @@ main() {
   test_cron_repairs_missing_snapshot_meta
   test_refresh_finishes_linked_home_move
   test_switch_ignores_torn_usage_cache
+  test_home_preview_never_repairs_other_profiles
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
