@@ -4413,6 +4413,20 @@ test_failed_marker_does_not_block_add() (
   "$cli" add alpha >/dev/null 2>&1 || fail "marker failure blocked next add"
 )
 
+test_cron_repairs_missing_snapshot_meta() (
+  setup_home_profiles
+  local run failures=0
+  export MOCK_ROTATED_ID="$(make_jwt alpha@example.com sub_alpha 1900000000)" CODEX_AUTH_NOW=1900000001
+  start_home_mock
+  rm "$profiles/alpha/meta.json"
+  for run in 1 2; do
+    "$cli" cron run scheduled alpha >/dev/null 2>&1 || failures=$((failures+1))
+  done
+  [[ $failures == 0 ]] || fail "$failures scheduled refreshes failed after metadata loss"
+  grep -q rotated_rotated_rt_alpha "$profiles/alpha/auth.json" || fail "did not renew twice"
+  cmp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "scheduled renewal diverged"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4790,6 +4804,7 @@ main() {
   test_failed_meta_repair_stops_switch
   test_save_refuses_another_account
   test_failed_marker_does_not_block_add
+  test_cron_repairs_missing_snapshot_meta
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
