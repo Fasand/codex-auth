@@ -4374,6 +4374,18 @@ test_failed_meta_repair_stops_switch() (
   [[ $(cat "$CODEX_HOME/accounts/current_profile") == alpha ]] || fail "changed marker"
 )
 
+test_save_refuses_another_account() (
+  setup_home_profiles
+  local output
+  cp "$CODEX_HOME/auth.json" "$HOME/live"
+  cp -R "$profiles/beta" "$HOME/work"
+  "$cli" remove alpha >/dev/null 2>&1 || fail "remove failed"
+  ! output=$("$cli" save beta 2>&1) || fail "save replaced an unrelated profile"
+  assert_contains "$output" "different account"
+  diff -r "$HOME/work" "$profiles/beta" || fail "save changed beta"
+  cmp "$HOME/live" "$CODEX_HOME/auth.json" || fail "save changed the live login"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4748,6 +4760,7 @@ main() {
   test_add_saves_the_displaced_login
   test_switch_checks_the_displaced_login
   test_failed_meta_repair_stops_switch
+  test_save_refuses_another_account
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
