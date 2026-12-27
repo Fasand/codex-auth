@@ -4427,6 +4427,19 @@ test_cron_repairs_missing_snapshot_meta() (
   cmp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "scheduled renewal diverged"
 )
 
+test_refresh_finishes_linked_home_move() (
+  setup_home_profiles
+  export MOCK_ROTATED_ID="$beta_id" CODEX_AUTH_NOW=1900000001
+  start_home_mock
+  mkdir -p "$homes/beta"
+  ln -s "$homes/beta/auth.json" "$profiles/beta/auth.json.homing"
+  ln "$profiles/beta/auth.json" "$homes/beta/auth.json"
+  "$cli" cron run interrupted beta >/dev/null 2>&1 || fail "scheduled renewal failed"
+  "$cli" home beta >/dev/null 2>&1 || fail "scheduled renewal stranded the linked home"
+  [[ -L "$profiles/beta/auth.json" ]] || fail "snapshot is not a home link"
+  grep -q rotated_rt_beta "$homes/beta/auth.json" || fail "home missed the renewal"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4805,6 +4818,7 @@ main() {
   test_save_refuses_another_account
   test_failed_marker_does_not_block_add
   test_cron_repairs_missing_snapshot_meta
+  test_refresh_finishes_linked_home_move
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens
