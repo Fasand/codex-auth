@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.8"
+EXPECTED_VERSION="0.15.9"
 
 # Inside tmux, the pickers would open a real fzf popup instead of the stub.
 unset TMUX TMUX_PANE
@@ -621,7 +621,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2026-12-26" ]] || fail "the current release is not first in the changelog"
+  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2026-12-27" ]] || fail "the current release is not first in the changelog"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -1977,6 +1977,40 @@ test_installer_works_with_nothing_left_to_install() (
   PATH="$stub:$PATH" /bin/bash "$ROOT_DIR/install.sh" --prefix "$(mktemp -d)" --skip-completions >/dev/null || fail "installer failed with every dependency present"
 )
 
+test_failed_install_keeps_executable() (
+  local dir stub
+  dir=$(mktemp -d)
+  stub=$(make_stub_codex_dir)
+  export PATH="$stub:$PATH"
+  bash "$ROOT_DIR/install.sh" --bin-dir "$dir" --skip-completions >/dev/null
+  cp "$dir/codex-auth" "$dir/before"
+  printf '%s\n' '#!/bin/bash' 'echo partial > "${!#}"; exit 1' > "$stub/install"
+  chmod +x "$stub/install"
+  ! bash "$ROOT_DIR/install.sh" --bin-dir "$dir" --skip-completions >/dev/null 2>&1 || fail "ignored partial install"
+  cmp -s "$dir/before" "$dir/codex-auth" || fail "partial install destroyed the executable"
+  [[ -x "$dir/codex-auth" ]] || fail "lost execute permission"
+)
+
+test_failed_completion_update_can_retry() (
+  local dir stub remote
+  dir=$(mktemp -d)
+  dir=$(cd "$dir" && pwd -P)
+  stub=$(make_stub_codex_dir)
+  remote=$(make_remote_release_fixture 9.9.9)
+  echo '# new completion' >> "$remote/completions/codex-auth.bash"
+  export PATH="$stub:$PATH"
+  bash "$ROOT_DIR/install.sh" --bin-dir "$dir/bin" --completion-dir "$dir/comp" >/dev/null
+  printf '%s\n' '#!/bin/bash' '[[ $2 != 0644 ]] || exit 1' "exec $(command -v install) \"\$@\"" > "$stub/install"
+  chmod +x "$stub/install"
+  export CODEX_AUTH_INSTALL_FROM="file://$remote"
+  ! "$dir/bin/codex-auth" update >/dev/null 2>&1 || fail "ignored completion failure"
+  rm "$stub/install"
+  "$dir/bin/codex-auth" update >/dev/null 2>&1 || fail "retry failed"
+  cmp -s "$remote/completions/codex-auth.bash" "$dir/comp/codex-auth" || fail "retry left stale completion"
+  sed "s|^INSTALLED_COMPLETION_DIR=.*|INSTALLED_COMPLETION_DIR=$dir/comp|" "$remote/bin/codex-auth" > "$dir/expected"
+  cmp "$dir/expected" "$dir/bin/codex-auth" || fail "retry left stale program"
+)
+
 test_update_reuses_a_custom_completion_dir() (
   local dir remote
   dir=$(mktemp -d)
@@ -3269,6 +3303,18 @@ test_refresh_with_stats_flag_includes_session_footer() {
   trap - RETURN
 }
 
+test_stats_warn_on_cache_write_failure() (
+  local cache=$1 warning
+  CODEX_HOME=$(mktemp -d)
+  export CODEX_HOME
+  export CODEX_AUTH_PRICING_URL="file://$CODEX_HOME/prices"
+  write_pricing_fixture "$CODEX_HOME/prices"
+  write_rollout_fixture "$CODEX_HOME" "2026/04/12" "rollout-a" "2026-04-12T08:05:00Z" "gpt-5.4" 1000 200 100 40 1100
+  mkdir -p "$CODEX_HOME/accounts/$cache-cache.json"
+  warning=$(/bin/bash "$ROOT_DIR/bin/codex-auth" stats 2>&1 >/dev/null) || fail "failed $cache cache write stopped stats"
+  [[ "$warning" == "Warning: could not write $cache cache." ]] || fail "missing or noisy $cache cache warning"
+)
+
 test_stats_reports_overview_daily_and_model_breakdown() {
   local home_dir pricing_file output
   home_dir=$(mktemp -d)
@@ -4115,6 +4161,14 @@ test_odd_usage_values_do_not_break_the_table() (
   done
 )
 
+assert_cached_totals() {
+  python3 -I -S - "$HOME/stats.json" "$@" <<'PY' || fail "wrong cached token counts"
+import json, sys
+entries = json.load(open(sys.argv[1]))['entries']
+assert [e['total_tokens'] for v in entries.values() for e in v['events']] == list(map(int, sys.argv[2:]))
+PY
+}
+
 test_stats_skip_malformed_records_and_failed_reads() (
   setup_home_profiles
   local output day="$CODEX_HOME/sessions/2026/06/01" good
@@ -4132,14 +4186,11 @@ test_stats_skip_malformed_records_and_failed_reads() (
   # West of UTC, the first instant of year 1 has no local date.
   output=$(TZ=America/New_York "$cli" stats 2>&1) || fail "one malformed record stopped the statistics: $output"
   grep -Eq '1[.,]?2' <<< "$output" || fail "the good record is missing: $output"
-  python3 -I -S - "$HOME/stats.json" <<'PY'
-import json, sys
-entries = json.load(open(sys.argv[1]))['entries']
-assert [e['total_tokens'] for v in entries.values() for e in v['events']] == [1234], entries
-PY
+  assert_cached_totals 1234
   # A file that cannot be read now is not remembered as empty.
-  mkdir "$day/rollout-b.jsonl"
-  "$cli" stats --utc >/dev/null 2>&1 || fail "an unreadable session stopped the statistics"
+  mkdir "$day/rollout-b.jsonl" "$day/rollout-b2.jsonl"
+  output=$("$cli" stats --utc 2>&1 >/dev/null) || fail "an unreadable session stopped the statistics"
+  [[ "$output" == "Warning: skipped 2 unreadable session files; statistics may be incomplete." ]] || fail "missing or noisy session read warning"
   ! grep -q rollout-b "$HOME/stats.json" || fail "cached a failed read as an empty session"
 )
 
@@ -4244,15 +4295,18 @@ test_pasted_callback_stays_private() {
 test_completion_never_runs_names() (
   setup_home_profiles
   local words
+  mkdir "$profiles/notes"
+  touch "$profiles/notes/todo"
   mkdir "$profiles/\$(touch pwned)" "$profiles/\`touch pwned\`" "$profiles/two words"
   mkdir "$HOME/stub"
   printf '%s\n' '#!/bin/bash' "echo '# BEGIN codex-auth touch \$(touch pwned)'" "echo '# BEGIN codex-auth touch daily-0830-all'" > "$HOME/stub/crontab"
   chmod +x "$HOME/stub/crontab"
   cd "$HOME"
-  for words in "switch " "touch " "cron run " "cron delete "; do
+  for words in "switch " "remove " "touch " "cron run " "cron delete "; do
     PATH="$HOME/stub:$PATH" /bin/bash -c 'source "$1"; COMP_WORDS=(codex-auth $2 ""); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); _codex_auth_completion; printf "%s\n" "${COMPREPLY[@]}"' \
       _ "$ROOT_DIR/completions/codex-auth.bash" "$words" > "$HOME/offered"
     [[ ! -e pwned ]] || fail "completing '$words' ran a command"
+    ! grep -qx notes "$HOME/offered" || fail "completing '$words' offered notes"
     ! grep -Ev '^[A-Za-z0-9._-]+$' "$HOME/offered" || fail "completing '$words' offered text the shell would run"
     grep -Eq '^(alpha|daily-0830-all)$' "$HOME/offered" || fail "completing '$words' lost the real names"
   done
@@ -4309,6 +4363,162 @@ test_touch_all_stops_at_a_login_made_meanwhile() (
   cmp "$HOME/new" "$CODEX_HOME/auth.json" || fail "touch --all erased a login made meanwhile"
   assert_contains "$output" "a login that no profile has"
   [[ $(wc -l < "$HOME/runs") -eq 1 ]] || fail "touch --all went on after the conflict"
+)
+
+test_add_saves_the_displaced_login() (
+  setup_home_profiles
+  make_login_stub
+  cp "$profiles/beta/auth.json" "$HOME/incoming"
+  sed 's/rt_alpha/rt_raced/' "$CODEX_HOME/auth.json" > "$HOME/raced"
+  printf '%s\n' '#!/bin/bash' 'if [[ ${!#} == "$CODEX_HOME/auth.json.pre-add" ]]; then /bin/mv "$HOME/raced" "$CODEX_HOME/auth.json"; fi' \
+    'exec /bin/mv "$@"' > "$HOME/mv"
+  chmod +x "$HOME/mv"
+  PATH="$HOME:$PATH" "$cli" add beta >/dev/null 2>&1 || fail "add failed"
+  [[ ! -e "$HOME/raced" ]] || fail "missed the stash move"
+  grep -q rt_raced "$profiles/alpha/auth.json" || fail "add lost the renewal at the stash move"
+)
+
+test_switch_checks_the_displaced_login() (
+  setup_home_profiles
+  local output
+  sed 's/rt_alpha/rt_late/' "$CODEX_HOME/auth.json" > "$HOME/raced"
+  cat > "$HOME/mv" <<'SCRIPT'
+#!/bin/bash
+if [[ -f "$HOME/raced" && ( $1 == "$CODEX_HOME/auth.json" || ${!#} == "$CODEX_HOME/auth.json" ) ]]; then
+  /bin/mv "$HOME/raced" "$CODEX_HOME/auth.json"
+fi
+exec /bin/mv "$@"
+SCRIPT
+  chmod +x "$HOME/mv"
+  ! output=$(PATH="$HOME:$PATH" "$cli" switch beta 2>&1) || fail "switch overwrote the last-moment renewal"
+  [[ ! -e "$HOME/raced" ]] || fail "missed the final move"
+  assert_contains "$output" "again"
+  grep -q rt_late "$CODEX_HOME/auth.json" || fail "lost the displaced login"
+  cmp -s "$profiles/beta/auth.json" "$CODEX_HOME/auth.json" && fail "replaced the live login"
+  [[ $(cat "$CODEX_HOME/accounts/current_profile") == alpha ]] || fail "changed marker"
+)
+
+test_switch_rebuilds_damaged_snapshot() (
+  setup_home_profiles
+  local damage auth="$profiles/alpha/auth.json"
+  cp "$CODEX_HOME/auth.json" "$HOME/live"
+  for damage in missing torn; do
+    if [[ $damage == missing ]]; then rm "$auth"; else printf '{"tok' > "$auth"; fi
+    "$cli" switch beta >/dev/null 2>&1 || fail "switch failed with $damage snapshot"
+    cmp -s "$HOME/live" "$auth" || fail "switch did not rebuild $damage snapshot from live login"
+    "$cli" switch alpha >/dev/null 2>&1 || fail "could not switch back after $damage snapshot"
+    cmp -s "$HOME/live" "$CODEX_HOME/auth.json" || fail "restored a different login"
+  done
+)
+
+test_failed_meta_repair_stops_switch() (
+  setup_home_profiles
+  local output
+  sed 's/rt_alpha/rt_renewed/' "$profiles/alpha/auth.json" > "$CODEX_HOME/auth.json"
+  rm "$profiles/alpha/meta.json"
+  printf '%s\n' '#!/bin/bash' '[[ $1 != */alpha/meta.json.tmp.* ]] || exit 1' 'exec /usr/bin/mktemp "$@"' > "$HOME/mktemp"
+  chmod +x "$HOME/mktemp"
+  ! output=$(PATH="$HOME:$PATH" "$cli" switch beta 2>&1) || fail "switch continued after metadata repair failed"
+  assert_contains "$output" "meta.json"
+  grep -q rt_renewed "$CODEX_HOME/auth.json" || fail "failed repair displaced the renewal"
+  [[ $(cat "$CODEX_HOME/accounts/current_profile") == alpha ]] || fail "changed marker"
+)
+
+test_save_refuses_another_account() (
+  setup_home_profiles
+  local output
+  cp "$CODEX_HOME/auth.json" "$HOME/live"
+  cp -R "$profiles/beta" "$HOME/work"
+  "$cli" remove alpha >/dev/null 2>&1 || fail "remove failed"
+  ! output=$("$cli" save beta 2>&1) || fail "save replaced an unrelated profile"
+  assert_contains "$output" "different account"
+  diff -r "$HOME/work" "$profiles/beta" || fail "save changed beta"
+  cmp "$HOME/live" "$CODEX_HOME/auth.json" || fail "save changed the live login"
+)
+
+test_failed_marker_does_not_block_add() (
+  setup_home_profiles
+  make_login_stub
+  local marker="$CODEX_HOME/accounts/current_profile"
+  sed 's/rt_beta/rt_new/' "$profiles/beta/auth.json" > "$HOME/incoming"
+  rm "$marker" && mkdir "$marker"
+  ! "$cli" add beta >/dev/null 2>&1 || fail "ignored marker failure"
+  cmp "$HOME/incoming" "$profiles/beta/auth.json" || fail "marker failure lost beta"
+  rmdir "$marker"
+  cp "$profiles/alpha/auth.json" "$HOME/incoming"
+  "$cli" add alpha >/dev/null 2>&1 || fail "marker failure blocked next add"
+)
+
+test_cron_repairs_snapshot_meta() (
+  setup_home_profiles
+  local damage meta="$profiles/alpha/meta.json"
+  export MOCK_ROTATED_ID="$(make_jwt alpha@example.com sub_alpha 1900000000)" CODEX_AUTH_NOW=1900000001
+  start_home_mock
+  for damage in missing empty torn; do
+    case $damage in
+      missing) rm "$meta" ;;
+      empty) : > "$meta" ;;
+      torn) printf '{"profileName":' > "$meta" ;;
+    esac
+    "$cli" cron run scheduled alpha >/dev/null 2>&1 || fail "scheduled refresh failed with $damage meta.json"
+    grep -q acct_alpha "$meta" || fail "did not repair $damage meta.json"
+  done
+  grep -q rotated_rotated_rotated_rt_alpha "$profiles/alpha/auth.json" || fail "did not renew three times"
+  cmp "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "scheduled renewal diverged"
+)
+
+test_refresh_finishes_linked_home_move() (
+  setup_home_profiles
+  export MOCK_ROTATED_ID="$beta_id" CODEX_AUTH_NOW=1900000001
+  start_home_mock
+  mkdir -p "$homes/beta"
+  ln -s "$homes/beta/auth.json" "$profiles/beta/auth.json.homing"
+  ln "$profiles/beta/auth.json" "$homes/beta/auth.json"
+  "$cli" cron run interrupted beta >/dev/null 2>&1 || fail "scheduled renewal failed"
+  "$cli" home beta >/dev/null 2>&1 || fail "scheduled renewal stranded the linked home"
+  [[ -L "$profiles/beta/auth.json" ]] || fail "snapshot is not a home link"
+  grep -q rotated_rt_beta "$homes/beta/auth.json" || fail "home missed the renewal"
+)
+
+test_switch_ignores_torn_usage_cache() (
+  setup_home_profiles
+  local cache="$profiles/alpha/usage.json"
+  rm -r "$profiles/beta"
+  printf '{"derived":' > "$cache"
+  printf '%s\n' '#!/bin/bash' 'sed -n 2p' > "$HOME/fzf" && chmod +x "$HOME/fzf"
+  CODEX_AUTH_FORCE_FZF=1 PATH="$HOME:$PATH" "$cli" switch >/dev/null 2>&1 || fail "torn usage cache hid the only profile"
+  ln "$cache" "$HOME/previous"
+  start_home_mock
+  "$cli" refresh alpha >/dev/null 2>&1 || fail "usage refresh failed"
+  [[ ! "$cache" -ef "$HOME/previous" ]] || fail "usage refresh truncated the old file"
+  grep -q fetchedAt "$cache" || fail "usage refresh did not publish"
+)
+
+test_home_preview_never_repairs_other_profiles() (
+  setup_home_profiles
+  rm "$profiles/alpha/meta.json"
+  cp -R "$profiles" "$HOME/before"
+  "$cli" home beta --dry-run >/dev/null || fail "preview failed"
+  diff -r "$HOME/before" "$profiles" >/dev/null || fail "preview changed other profiles"
+  sed 's/rt_beta/rt_dup/' "$profiles/beta/auth.json" > "$profiles/alpha/auth.json"
+  ! "$cli" home beta --dry-run >/dev/null 2>&1 || fail "preview missed a duplicate without metadata"
+  [[ ! -e "$profiles/alpha/meta.json" ]] || fail "preview wrote metadata"
+)
+
+test_switch_interrupt_after_displacement() (
+  setup_home_profiles
+  sed 's/rt_alpha/rt_interrupted/' "$CODEX_HOME/auth.json" > "$HOME/raced"
+  cat > "$HOME/mv" <<'SCRIPT'
+#!/bin/bash
+if [[ $1 == "$CODEX_HOME/auth.json" ]]; then
+  /bin/mv "$HOME/raced" "$1" && /bin/mv "$@" && kill -TERM "$PPID"
+else
+  exec /bin/mv "$@"
+fi
+SCRIPT
+  chmod +x "$HOME/mv"
+  ! PATH="$HOME:$PATH" "$cli" switch beta >/dev/null 2>&1 || fail "ignored renewal"
+  grep -qs rt_interrupted "$CODEX_HOME/auth.json" || fail "interrupted switch stranded the displaced login"
 )
 
 test_save_keeps_the_newer_login() (
@@ -4468,17 +4678,13 @@ test_stats_count_a_repeated_report_once() (
   export CODEX_AUTH_NOW=2026-06-01T12:00:00Z CODEX_AUTH_PRICING_URL=http://127.0.0.1:9/pricing CODEX_AUTH_SESSION_STATS_CACHE_PATH="$HOME/stats.json"
   report() { printf '{"type":"event_msg","timestamp":"2026-06-01T10:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":%s,"total_tokens":%s},"total_token_usage":%s}}}\n' "$1" "$1" "$2"; }
   # 100, the same report again, 50 more, then two reports without a running total.
-  { report 100 '{"total_tokens":100}'; report 100 '{"total_tokens":100}'; report 50 '{"total_tokens":150}'; report 7 null; report 7 null; } > "$day/rollout-a.jsonl"
+  { report 100 '{"total_tokens":100}'; report 100 '{"total_tokens":100}'; report 50 '{"total_tokens":150}'; report 7 null; report 7 null; } > "$day/rollout-999.jsonl"
   "$cli" stats --utc >/dev/null 2>&1 || fail "stats failed"
-  python3 -I -S - "$HOME/stats.json" <<'PY' || fail "a repeated report was counted twice"
-import json, sys
-cache = json.load(open(sys.argv[1]))
-assert [e['total_tokens'] for v in cache['entries'].values() for e in v['events']] == [100, 50, 7, 7], cache
-PY
+  assert_cached_totals 100 50 7 7
   # Figures cached by an older version are counted again.
   sed -i.bak 's/"cache_schema_version": [0-9]*/"cache_schema_version": 1/; s/"total_tokens": 50/"total_tokens": 999/' "$HOME/stats.json"
   "$cli" stats --utc >/dev/null 2>&1 || fail "stats failed"
-  ! grep -q 999 "$HOME/stats.json" || fail "kept double counts cached by an older version"
+  assert_cached_totals 100 50 7 7
 )
 
 test_usage_error_keeps_the_rotation_error() (
@@ -4614,6 +4820,8 @@ main() {
   test_installer_refuses_colliding_destinations
   test_installer_requires_a_supported_python
   test_installer_works_with_nothing_left_to_install
+  test_failed_install_keeps_executable
+  test_failed_completion_update_can_retry
   test_update_reuses_a_custom_completion_dir
   test_failed_automatic_update_still_runs_the_command
   test_update_check_stays_quiet_when_stdout_is_piped
@@ -4643,6 +4851,8 @@ main() {
   test_list_skips_session_stats_by_default_and_with_stats_opts_in
   test_refresh_with_stats_flag_includes_session_footer
   test_stats_reports_overview_daily_and_model_breakdown
+  test_stats_warn_on_cache_write_failure pricing
+  test_stats_warn_on_cache_write_failure session-stats
   test_statistics_alias_and_all_period_cap_daily_rows
   test_stats_assigns_each_day_with_that_dates_own_utc_offset
   test_dot_prefixed_profiles_are_listed_and_dot_names_refused
@@ -4684,6 +4894,17 @@ main() {
   test_cron_schedule_is_not_a_command
   test_reset_counts_only_real_credits
   test_touch_all_stops_at_a_login_made_meanwhile
+  test_add_saves_the_displaced_login
+  test_switch_checks_the_displaced_login
+  test_switch_rebuilds_damaged_snapshot
+  test_failed_meta_repair_stops_switch
+  test_save_refuses_another_account
+  test_failed_marker_does_not_block_add
+  test_cron_repairs_snapshot_meta
+  test_refresh_finishes_linked_home_move
+  test_switch_ignores_torn_usage_cache
+  test_home_preview_never_repairs_other_profiles
+  test_switch_interrupt_after_displacement
   test_save_keeps_the_newer_login
   test_switch_never_saves_a_login_without_tokens
   test_missing_meta_does_not_lose_renewed_tokens

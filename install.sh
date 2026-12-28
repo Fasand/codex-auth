@@ -48,22 +48,6 @@ have_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
-use_color() {
-  [[ -n "${NO_COLOR:-}" ]] && return 1
-  [[ "${FORCE_COLOR:-}" == "1" || "${FORCE_COLOR:-}" == "true" || "${FORCE_COLOR:-}" == "always" ]] && return 0
-  [[ -t 1 ]]
-}
-
-paint() {
-  local code=$1
-  local text=$2
-  if use_color; then
-    printf '\033[%sm%s\033[0m' "$code" "$text"
-  else
-    printf '%s' "$text"
-  fi
-}
-
 status_icon() {
   local state=$1
   case "$state" in
@@ -107,20 +91,6 @@ append_unique() {
     [[ "$item" == "$value" ]] && return 0
   done
   eval "${array_name}+=(\"$value\")"
-}
-
-print_section() {
-  local title=$1
-  shift || true
-  echo "$title"
-  if [[ $# -eq 0 ]]; then
-    echo "  (none)"
-    return 0
-  fi
-  local item
-  for item in "$@"; do
-    echo "  - $item"
-  done
 }
 
 array_contains() {
@@ -533,13 +503,24 @@ if [[ $skip_completions -eq 0 ]]; then
     awk '/^INSTALLED_COMPLETION_DIR=/ { print ENVIRON["LINE"]; next } { print }' "$executable_src" > "$executable_src.new"
   mv "$executable_src.new" "$executable_src"
 fi
-install -m 0755 "$executable_src" "$bin_dir/codex-auth"
-echo "Installed codex-auth to $bin_dir/codex-auth"
+
+# A short copy must not truncate the working installation.
+install_file() {
+  local staged
+  staged=$(mktemp "$3.tmp.XXXXXX") || return 1
+  if ! install -m "$1" "$2" "$staged" || ! mv -f "$staged" "$3"; then
+    rm -f "$staged"
+    return 1
+  fi
+}
 
 if [[ $skip_completions -eq 0 ]]; then
-  install -m 0644 "$completion_src" "$completion_dir/codex-auth"
+  install_file 0644 "$completion_src" "$completion_dir/codex-auth"
   echo "Installed Bash completion to $completion_dir/codex-auth"
 fi
+# The executable's version tells update whether it needs to retry.
+install_file 0755 "$executable_src" "$bin_dir/codex-auth"
+echo "Installed codex-auth to $bin_dir/codex-auth"
 
 if [[ ":$PATH:" != *":$bin_dir:"* ]]; then
   echo

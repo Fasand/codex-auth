@@ -4,7 +4,7 @@ Manage multiple ChatGPT Codex `auth.json` profiles from the command line.
 
 `codex-auth` is a small, practical utility for saving, switching, listing, and refreshing multiple Codex login profiles. It is vibe-coded in the best sense: built quickly, kept useful, and polished enough to share.
 
-Current version: `0.15.8`
+Current version: `0.15.9`
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 
@@ -128,7 +128,7 @@ Examples:
 bash <(curl -fsSL https://raw.githubusercontent.com/Fasand/codex-auth/main/install.sh)
 ```
 
-Existing installations continue to update in place; you do not need to remove anything first.
+Existing installations update in place. The installer replaces each file only after copying it successfully and installs the executable last. If an update fails, fix the reported problem and retry `codex-auth update`.
 
 ### Automatic update check
 

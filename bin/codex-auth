@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.15.8"
+APP_VERSION="0.15.9"
 # install.sh records the completion directory here, so update can reuse it.
 INSTALLED_COMPLETION_DIR=""
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
@@ -225,7 +225,7 @@ PY
       # A completed login can invalidate the stash even before login status runs.
       if [[ -f "$ADD_STASH" ]] && auth_is_usable "$ADD_INCOMING" login \
         && live_auth_matches_profile "$ADD_INCOMING" "$ADD_STASH" default; then
-        if ! mv -f "$ADD_INCOMING" "$AUTH_FILE"; then
+        if ! publish_login "$ADD_INCOMING"; then
           note "Could not activate renewed default login; kept at $ADD_INCOMING"
           return 1
         fi
@@ -233,7 +233,8 @@ PY
         if [[ -n "$ADD_OUTGOING" ]] && ! sync_live_auth_to_profile_snapshot "$ADD_OUTGOING" user "$ADD_STASH"; then
           note "Default login renewed but could not sync '$ADD_OUTGOING'"
         fi
-        rm -f "$ADD_STASH" || note "Could not remove spent stash at $ADD_STASH"
+        auth_is_usable "$AUTH_FILE" login && live_auth_matches_profile "$AUTH_FILE" "$ADD_STASH" default \
+          && rm -f "$ADD_STASH" || note "Previous login kept at $ADD_STASH"
         return 0
       fi
       if [[ -n "$ADD_HOME" ]] && recover_home_renewal; then
@@ -246,16 +247,8 @@ PY
     fi
   fi
   if [[ -n "$ADD_STASH" && -f "$ADD_STASH" && ( -n "$ADD_INCOMING" || ! -f "$AUTH_FILE" ) ]]; then
-    mv -f "$ADD_STASH" "$AUTH_FILE" \
-      || note "Could not restore previous login; kept at $ADD_STASH"
+    publish_login "$ADD_STASH" || note "Could not restore previous login; kept at $ADD_STASH"
   fi
-}
-
-color_output_enabled() {
-  [[ "${CODEX_AUTH_FORCE_COLOR:-0}" == "1" ]] && return 0
-  [[ -n "${NO_COLOR:-}" ]] && return 1
-  [[ "${TERM:-}" == "dumb" ]] && return 1
-  [[ -t 1 ]]
 }
 
 style_color_enabled() {
@@ -303,16 +296,18 @@ sys.exit(not (any(pair) or other))
 PY
 }
 
-# Put a copy of $1 at $2 in one step: private from the first byte, and $2 keeps
-# its old content if anything fails. With $3, the copy must be a usable login.
-# With $4, $2 must still hold what $4 holds: Codex does not take our lock.
+# Stage a private copy of $1 beside $2. With $3 it must be a usable login.
+# For switch, $4 is the saved outgoing login, if known.
 replace_private() {
   local staged
   [[ ! -d "$2" ]] || return 1
   staged=$(mktemp "$2.tmp.XXXXXX") || return 1
-  if cp "$1" "$staged" && { [[ -z "${3:-}" ]] || auth_is_usable "$staged"; } \
-    && { [[ -z "${4:-}" ]] || cmp -s "$2" "$4"; } && mv -f "$staged" "$2"; then
-    return 0
+  if cp "$1" "$staged"; then
+    if [[ -z "${3:-}" ]]; then
+      mv -f "$staged" "$2" && return 0
+    elif auth_is_usable "$staged" && switch_live "$staged" "$4"; then
+      return 0
+    fi
   fi
   rm -f "$staged"
   return 1
@@ -501,6 +496,14 @@ def matching_keys(left, right):
         sys.exit(mismatch)
     return common
 
+def identity_pair(pair):
+    id_claims = jwt_claims(pair.get('id_token'))
+    access_claims = jwt_claims(pair.get('access_token'))
+    identity = user_claims(id_claims)
+    bearer = user_claims(access_claims)
+    linked = matching_keys(identity, bearer)
+    return id_claims, access_claims, bearer, linked, {**identity, **bearer}
+
 if expected:
     if scope == 'snapshot' and not tokens and obj.get('OPENAI_API_KEY'):
         sys.exit(3)  # An API key is another credential, not an unclear login.
@@ -510,6 +513,10 @@ if expected:
         sys.exit(mismatch)
     if not isinstance(meta, dict):
         sys.exit(mismatch)
+    if scope == 'preview':
+        held = meta.get('tokens') or {}
+        meta = {**identity_pair(held)[-1], 'accountId': held.get('account_id')}
+        scope = 'auto'
     account = tokens.get('account_id')
     if scope == 'default':
         previous = meta.get('tokens') or {}
@@ -533,12 +540,7 @@ def names_user(saved_tokens):
     return any(user_claims(jwt_claims(saved_tokens.get(k))) for k in ('id_token', 'access_token'))
 
 def checked_claims(tokens):
-    id_claims = jwt_claims(tokens.get('id_token'))
-    access_claims = jwt_claims(tokens.get('access_token'))
-    identity = user_claims(id_claims)
-    bearer = user_claims(access_claims)
-    linked = matching_keys(identity, bearer)
-    user = {**identity, **bearer}
+    id_claims, access_claims, bearer, linked, user = identity_pair(tokens)
     if not expected:
         return id_claims, access_claims, user
     if scope == 'default':
@@ -682,7 +684,6 @@ latest_session_snapshot_json() {
   python3 -I -S -X utf8 - "$sessions_dir" <<'PY'
 import datetime as dt
 import json
-import math
 import os
 import sys
 from pathlib import Path
@@ -768,13 +769,44 @@ raise SystemExit(1)
 PY
 }
 
+usage_python() {
+  {
+    command -p cat <<'PY'
+import json
+import sys
+from pathlib import Path
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+def read_cache(path):
+    try:
+        return as_dict(json.loads(Path(path).read_text()))
+    except (OSError, ValueError):
+        return {}
+
+def write_cache(path, data):
+    import tempfile
+    handle = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
+    staged = Path(handle.name)
+    try:
+        with handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+PY
+    command -p cat
+  } | "$@"
+}
+
 refresh_usage_python() {
   local auth_path=$1
   local usage_path=$2
   local include_session=${3:-0}
   local session_json=${4:-}
   local profile_name=${5:-}
-  auth_python "$profile_name" "$auth_path" "${6:-}" user "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
+  usage_python auth_python "$profile_name" "$auth_path" "${6:-}" user "$usage_path" "$DEFAULT_USAGE_URL" "$FALLBACK_USAGE_URL" "$include_session" "$session_json" "$APP_VERSION" "$DEFAULT_RESET_CREDITS_URL" <<'PY'
 import os
 import re
 import urllib.error
@@ -919,14 +951,7 @@ for url in urls:
             if not isinstance(data, dict):
                 raise ValueError('not an object')
             data = with_valid_windows(data)
-            carried_error = None
-            try:
-                previous = json.loads(Path(usage_path).read_text())
-                candidate = previous.get('lastRefreshError') if isinstance(previous, dict) else None
-                if isinstance(candidate, dict) and candidate.get('source') == 'refresh-tokens':
-                    carried_error = candidate
-            except Exception:
-                carried_error = None
+            carried_error = as_dict(read_cache(usage_path).get('lastRefreshError'))
             payload = {
                 'fetchedAt': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 'source': 'live',
@@ -960,9 +985,9 @@ for url in urls:
                                 payload['derived'][key] = value
                 except Exception:
                     pass
-            if carried_error is not None:
+            if carried_error.get('source') == 'refresh-tokens':
                 payload['lastRefreshError'] = carried_error
-            Path(usage_path).write_text(json.dumps(payload, indent=2, sort_keys=True), encoding='utf-8')
+            write_cache(Path(usage_path), payload)
             print(json.dumps(payload))
             raise SystemExit(0)
     except urllib.error.HTTPError as exc:
@@ -997,21 +1022,13 @@ record_profile_refresh_error() {
   local usage_path=$2
   local message=$3
   local source=${4:-usage}
-  python3 -I -S -X utf8 - "$profile_name" "$usage_path" "$message" "$source" <<'PY'
+  usage_python python3 -I -S -X utf8 - "$profile_name" "$usage_path" "$message" "$source" <<'PY'
 import datetime as dt
-import json
 import re
-import sys
-from pathlib import Path
 
 profile_name, usage_path, message, source = sys.argv[1:5]
 path = Path(usage_path)
-try:
-    usage = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-    if not isinstance(usage, dict):
-        usage = {}
-except Exception:
-    usage = {}
+usage = read_cache(path)
 # A failed token renewal stays on record until a renewal works; a failed usage
 # lookup is often only its result.
 previous = usage.get('lastRefreshError')
@@ -1042,7 +1059,7 @@ usage['lastRefreshError'] = {
     'source': source,
 }
 path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(json.dumps(usage, indent=2, sort_keys=True), encoding='utf-8')
+write_cache(path, usage)
 PY
 }
 
@@ -1056,25 +1073,10 @@ profile_display_payload_json() {
   local usage_path=$3
   local active_name=${4:-}
   local use_utc=${5:-0}
-  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" "$state" "$home" <<'PY'
+  usage_python python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc" "$state" "$home" <<'PY'
 import datetime as dt
-import json
-import sys
-from pathlib import Path
 
 profile_name, meta_path, usage_path, active_name, use_utc, state, home = sys.argv[1:]
-
-
-def read_cache(path):
-    try:
-        data = json.loads(Path(path).read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def as_dict(value):
-    return value if isinstance(value, dict) else {}
 
 
 def number(value):
@@ -1261,38 +1263,22 @@ print(json.dumps(payload))
 PY
 }
 
-render_profile_line() {
-  local profile_name=$1
-  local active_name=${2:-}
-  local use_utc=${3:-0}
-  local meta_path usage_path
-  local payload_json
-  meta_path=$(profile_meta_path "$profile_name")
-  usage_path=$(profile_usage_path "$profile_name")
-  payload_json=$(profile_display_payload_json "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc")
-  python3 -I -S -X utf8 - "$payload_json" <<'PY'
+render_python() {
+  {
+    command -p cat <<'PY'
 import json
 import os
 import re
 import sys
+from pathlib import Path
 
-payload = json.loads(sys.argv[1])
-
-
-def use_color():
-    if os.environ.get('CODEX_AUTH_FORCE_COLOR') == '1':
-        return True
-    if os.environ.get('NO_COLOR'):
-        return False
-    if os.environ.get('TERM') == 'dumb':
-        return False
-    return sys.stdout.isatty()
+color_enabled = os.environ.get('CODEX_AUTH_FORCE_COLOR') == '1' or (
+    not os.environ.get('NO_COLOR') and os.environ.get('TERM') != 'dumb' and sys.stdout.isatty()
+)
 
 
 def paint(text, style_name):
-    if not text:
-        return text
-    if not use_color():
+    if not text or not color_enabled:
         return text
     style = os.environ.get(style_name, '')
     return f"\033[{style}m{text}\033[0m" if style else text
@@ -1310,6 +1296,26 @@ def percent_style(value):
     return paint(value, 'CODEX_AUTH_THEME_PERCENT_BAD_STYLE')
 
 
+def read_rows(path):
+    lines = Path(path).read_text(encoding='utf-8').splitlines()
+    return [json.loads(line.strip()) for line in lines if line.strip()]
+
+PY
+    command -p cat
+  } | python3 -I -S -X utf8 - "$@"
+}
+
+render_profile_line() {
+  local profile_name=$1
+  local active_name=${2:-}
+  local use_utc=${3:-0}
+  local meta_path usage_path
+  local payload_json
+  meta_path=$(profile_meta_path "$profile_name")
+  usage_path=$(profile_usage_path "$profile_name")
+  payload_json=$(profile_display_payload_json "$profile_name" "$meta_path" "$usage_path" "$active_name" "$use_utc")
+  render_python "$payload_json" <<'PY'
+payload = json.loads(sys.argv[1])
 parts = []
 marker = paint('*', 'CODEX_AUTH_THEME_ACTIVE_STYLE') if payload.get('active') else '-'
 profile_style = 'CODEX_AUTH_THEME_ISSUE_STYLE' if payload.get('issue') else 'CODEX_AUTH_THEME_PROFILE_STYLE'
@@ -1349,15 +1355,11 @@ profile_switch_row_tsv() {
   local meta_path usage_path
   meta_path=$(profile_meta_path "$profile_name")
   usage_path=$(profile_usage_path "$profile_name")
-  python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" <<'PY'
-import json
-import sys
-from pathlib import Path
-
+  usage_python python3 -I -S -X utf8 - "$profile_name" "$meta_path" "$usage_path" "$active_name" <<'PY'
 profile_name, meta_path, usage_path, active_name = sys.argv[1:5]
-meta = json.loads(Path(meta_path).read_text()) if Path(meta_path).exists() else {}
-usage = json.loads(Path(usage_path).read_text()) if Path(usage_path).exists() else {}
-derived = usage.get('derived') or {}
+meta = read_cache(meta_path)
+usage = read_cache(usage_path)
+derived = as_dict(usage.get('derived'))
 is_active = profile_name == active_name
 
 def ellipsize(value, width):
@@ -1398,7 +1400,7 @@ label2 = (window_label(derived.get('secondary_window_seconds')) or 'wk').ljust(3
 fiveh_col = pct(derived.get('five_hour_remaining_percent'))
 weekly_col = pct(derived.get('weekly_remaining_percent'))
 display = f"{active} {profile_col}  {email_col}  {label1} {fiveh_col}  {label2} {weekly_col}"
-resets = (usage.get('rate_limit_reset_credits') or {}).get('available_count')
+resets = as_dict(usage.get('rate_limit_reset_credits')).get('available_count')
 if resets:
     display += f"  {resets} reset{'s' if resets != 1 else ''} left"
 print(f"{profile_name}	{display}")
@@ -1533,48 +1535,10 @@ refresh_progress_clear() {
 }
 
 render_profile_table() {
-  local payload_file=$1
-  local color_enabled=0
-  if color_output_enabled; then
-    color_enabled=1
-  fi
-
-  python3 -I -S -X utf8 - "$payload_file" "$color_enabled" <<'PY'
-import json
-import os
-import re
-import sys
-from pathlib import Path
-
-rows = []
-for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
-    line = line.strip()
-    if line:
-        rows.append(json.loads(line))
-
+  render_python "$1" <<'PY'
+rows = read_rows(sys.argv[1])
 if not rows:
     raise SystemExit(0)
-
-color_enabled = sys.argv[2] == '1'
-
-
-def paint(text, style_name):
-    if not text or not color_enabled:
-        return text
-    style = os.environ.get(style_name, '')
-    return f"\033[{style}m{text}\033[0m" if style else text
-
-
-def percent_style(value):
-    match = re.search(r'(\d+)\s*%', value or '')
-    if not match:
-        return value
-    amount = int(match.group(1))
-    if amount >= 67:
-        return paint(value, 'CODEX_AUTH_THEME_PERCENT_OK_STYLE')
-    if amount >= 34:
-        return paint(value, 'CODEX_AUTH_THEME_PERCENT_WARN_STYLE')
-    return paint(value, 'CODEX_AUTH_THEME_PERCENT_BAD_STYLE')
 
 
 def profile_cell(row):
@@ -1690,33 +1654,17 @@ render_session_stats() {
   local focus_period=${3:-30d}
   local daily_limit=${4:-31}
   local force_recompute=${5:-0}
-  python3 -I -S -X utf8 - "$mode" "$SESSIONS_DIR" "$DEFAULT_PRICING_URL" "$DEFAULT_PRICING_CACHE_PATH" "$DEFAULT_PRICING_CACHE_TTL_SECONDS" "$use_utc" "$focus_period" "$daily_limit" "$DEFAULT_SESSION_STATS_CACHE_PATH" "$force_recompute" <<'PY'
+  render_python "$mode" "$SESSIONS_DIR" "$DEFAULT_PRICING_URL" "$DEFAULT_PRICING_CACHE_PATH" "$DEFAULT_PRICING_CACHE_TTL_SECONDS" "$use_utc" "$focus_period" "$daily_limit" "$DEFAULT_SESSION_STATS_CACHE_PATH" "$force_recompute" <<'PY'
 import datetime as dt
 import html
-import json
-import os
-import re
-import sys
 import urllib.request
 from collections import defaultdict
-from pathlib import Path
 
 mode, sessions_dir_arg, pricing_url, pricing_cache_path, pricing_ttl, use_utc, focus_period, daily_limit, session_stats_cache_path, force_recompute = sys.argv[1:11]
 sessions_dir = Path(sessions_dir_arg)
 cache_path = Path(pricing_cache_path)
 stats_cache_path = Path(session_stats_cache_path)
 force_recompute = force_recompute == '1'
-color_enabled = os.environ.get('CODEX_AUTH_FORCE_COLOR') == '1' or (
-    not os.environ.get('NO_COLOR') and os.environ.get('TERM') != 'dumb' and sys.stdout.isatty()
-)
-
-
-def paint(text, style_name):
-    if not text or not color_enabled:
-        return text
-    style = os.environ.get(style_name, '')
-    return f"\033[{style}m{text}\033[0m" if style else text
-
 
 def parse_dt(value):
     if value in (None, '', [], {}):
@@ -1847,12 +1795,12 @@ def load_cached_pricing():
         return None
 
 
-def write_cached_pricing(data):
+def write_cache(path, data, name):
     try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding='utf-8')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding='utf-8')
     except Exception:
-        pass
+        print(f"Warning: could not write {name} cache.", file=sys.stderr)
 
 
 def fetch_pricing():
@@ -1885,7 +1833,7 @@ def get_pricing():
         return cached, 'fresh-cache', None
     try:
         fresh = fetch_pricing()
-        write_cached_pricing(fresh)
+        write_cache(cache_path, fresh, 'pricing')
         return fresh, 'live-fetch', None
     except Exception as exc:
         if cached:
@@ -1916,20 +1864,6 @@ def load_session_stats_cache():
     if not isinstance(entries, dict):
         return {'entries': {}}
     return cached
-
-
-def write_session_stats_cache(entries):
-    try:
-        stats_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            'cache_schema_version': 2,
-            'generated_at': now_utc.strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'sessions_dir': str(sessions_dir),
-            'entries': entries,
-        }
-        stats_cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding='utf-8')
-    except Exception:
-        pass
 
 
 def raw_event_to_runtime(raw):
@@ -1964,11 +1898,7 @@ def parse_events_from_path(path):
     current_model = None
     running_total = None
     session_id = str(path)
-    try:
-        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
-    except OSError:
-        return None  # not an empty session: try again next time
-    for line in lines:
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
         try:
             obj = json.loads(line)
         except Exception:
@@ -2023,10 +1953,12 @@ def iter_events():
     cached_entries = cache.get('entries', {})
     next_entries = {}
     events = []
+    skipped = 0
     for path in sorted(sessions_dir.glob('**/rollout-*.jsonl')):
         try:
             stat = path.stat()
-        except Exception:
+        except OSError:
+            skipped += 1
             continue
         key = cache_key(path)
         entry = cached_entries.get(key) if isinstance(cached_entries, dict) else None
@@ -2035,9 +1967,11 @@ def iter_events():
             raw_events = entry.get('events') or []
             cache_stats['reused_files'] += 1
         else:
-            raw_events = parse_events_from_path(path)
-            if raw_events is None:
-                continue
+            try:
+                raw_events = parse_events_from_path(path)
+            except OSError:
+                skipped += 1
+                continue  # not an empty session: try again next time
             cache_stats['parsed_files'] += 1
         next_entries[key] = {
             'size': stat.st_size,
@@ -2048,8 +1982,16 @@ def iter_events():
             event = raw_event_to_runtime(raw)
             if event is not None:
                 events.append(event)
+    if skipped:
+        noun = 'file' if skipped == 1 else 'files'
+        print(f"Warning: skipped {skipped} unreadable session {noun}; statistics may be incomplete.", file=sys.stderr)
     if force_recompute or cache_stats['parsed_files'] > 0 or set(next_entries.keys()) != set(cached_entries.keys()):
-        write_session_stats_cache(next_entries)
+        write_cache(stats_cache_path, {
+            'cache_schema_version': 2,
+            'generated_at': now_utc.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'sessions_dir': str(sessions_dir),
+            'entries': next_entries,
+        }, 'session-stats')
     return events
 
 
@@ -2398,7 +2340,7 @@ home_command() {
     if [[ -f "$AUTH_FILE" ]] && { cmp -s "$AUTH_FILE" "$auth" || live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" maybe; }; then
       die "Profile '$name' is active; switch to another snapshot before moving it"
     fi
-    if other=$(login_saved_as_other "$name" "$auth"); then
+    if other=$(login_saved_as_other "$name" "$auth" "$dry"); then
       die "This login is also saved as '$other'; resolve the duplicate before moving '$name'"
     fi
   done
@@ -2580,32 +2522,42 @@ save_profile() {
   local dir staged
   dir=$(profile_dir "$profile_name")
   mkdir -p "$dir"
-  local renewed=0
-  cmp -s "$AUTH_FILE" "$dir/auth.json" || renewed=1
-  # An older login of the same account is spent already. A sign-in by add is new.
-  if [[ $renewed -eq 1 && -z "$ADD_INCOMING" ]] && ensure_meta "$profile_name" \
-    && live_auth_matches_profile "$AUTH_FILE" "$dir/meta.json"; then
-    local older=0
-    auth_is_older "$AUTH_FILE" "$dir/auth.json" || older=$?
-    [[ $older -ne 0 ]] || die "'$profile_name' already holds a newer login than $AUTH_FILE; nothing changed. To use it: codex-auth switch $profile_name"
-    [[ $older -ne 2 ]] || replace_private "$dir/auth.json" "$dir/auth.json.replaced" \
-      || die "Could not keep the earlier login of '$profile_name'; nothing changed"
-  fi
   # Check one private copy and describe it before it replaces the old snapshot.
   staged=$(mktemp "$dir/auth.json.tmp.XXXXXX") || die "Could not write to $dir"
-  if ! { cp "$AUTH_FILE" "$staged" && auth_is_usable "$staged" \
-      && write_meta_file "$profile_name" "$staged" "$staged.meta" \
-      && mv -f "$staged" "$dir/auth.json"; }; then
+  local renewed=0 older=0 error="" kind=any
+  [[ -z "$ADD_INCOMING" ]] || kind=login
+  if cp "$AUTH_FILE" "$staged" && auth_is_usable "$staged" "$kind"; then
+    cmp -s "$staged" "$dir/auth.json" || renewed=1
+    if [[ -e "$dir/auth.json" && ! -r "$dir/auth.json" ]]; then
+      error="Cannot read the existing login of '$profile_name'; nothing changed"
+    elif [[ $renewed -eq 1 || -n "$ADD_INCOMING" ]] && auth_is_usable "$dir/auth.json"; then
+      if ! ensure_meta "$profile_name" || ! live_auth_matches_profile "$staged" "$dir/meta.json" snapshot; then
+        error="Could not verify the login or you signed in with a different account than '$profile_name'; '$profile_name' unchanged"
+      elif [[ -z "$ADD_INCOMING" ]]; then
+        auth_is_older "$staged" "$dir/auth.json" || older=$?
+        if [[ $older -eq 0 ]]; then
+          error="'$profile_name' already holds a newer login than $AUTH_FILE; nothing changed. To use it: codex-auth switch $profile_name"
+        elif [[ $older -eq 2 ]] && ! replace_private "$dir/auth.json" "$dir/auth.json.replaced"; then
+          error="Could not keep the earlier login of '$profile_name'; nothing changed"
+        fi
+      fi
+    fi
+  else
+    error="Could not save $AUTH_FILE as '$profile_name': not a readable login"
+  fi
+  if [[ -n "$error" ]] || ! write_meta_file "$profile_name" "$staged" "$staged.meta" || ! mv -f "$staged" "$dir/auth.json"; then
     rm -f "$staged" "$staged.meta"
     rmdir "$dir" 2>/dev/null || true
-    die "Could not save $AUTH_FILE as '$profile_name': not a readable login, or the disk refused it; nothing changed"
+    die "${error:-Could not save $AUTH_FILE as '$profile_name': the disk refused it; nothing changed}"
   fi
   mv -f "$staged.meta" "$dir/meta.json"
   [[ $renewed -eq 0 ]] || clear_rotation_error "$dir/usage.json"
+  [[ -z "$ADD_STASH" ]] || settle_add_stash "$dir/auth.json"
   # add: the login is safe now, so an interrupt no longer has to roll it back.
   [[ -z "$ADD_INCOMING" ]] || rm -f "$ADD_INCOMING"
   ADD_INCOMING=""
-  write_current_profile_marker "$profile_name"
+  ADD_STASH=""
+  write_current_profile_marker "$profile_name" || die "Saved '$profile_name' but could not write $CURRENT_PROFILE_FILE"
   note "Saved profile '$profile_name'"
 }
 
@@ -2799,6 +2751,28 @@ PY
   note "  Keep tokens fresh automatically:  codex-auth cron setup"
 }
 
+switch_live() (
+  # Finish publication or rollback before the parent handles an interrupt.
+  trap '' INT TERM
+  local staged=$1 saved=$2 displaced=""
+  if [[ -f "$AUTH_FILE" ]]; then
+    displaced=$(mktemp "$AUTH_FILE.untracked.XXXXXX") || return 1
+    if ! stash_live "$displaced"; then
+      [[ -e "$AUTH_FILE" ]] || publish_login "$displaced" || note "Could not restore $displaced"
+      note "Could not move the live login safely; check $displaced"
+      return 1
+    fi
+  fi
+  if { [[ -z "$saved" ]] || cmp -s "$displaced" "$saved"; } && publish_login "$staged"; then
+    if [[ -n "$displaced" ]]; then
+      [[ -n "$saved" ]] && cmp -s "$displaced" "$saved" && rm -f "$displaced" || note "Previous login kept at $displaced"
+    fi
+    return 0
+  fi
+  [[ -z "$displaced" ]] || publish_login "$displaced" || note "Previous login kept at $displaced"
+  return 1
+)
+
 switch_profile() {
   ensure_dirs
   local target=${1:-}
@@ -2818,11 +2792,11 @@ switch_profile() {
   refuse_legacy_marker
   # Pre-switch: save live auth.json back to the profile it belongs to, found
   # by account identity (the marker can be missing or wrong). Live auth that
-  # matches no profile (a manual codex login) is left unsaved, as before; a
+  # matches no profile (a manual codex login) is kept separately; a
   # matching chain that cannot be saved stops the switch, since overwriting
   # live auth would lose it.
   local outgoing_name="" sync_status=0 saved=""
-  outgoing_name=$(find_live_profile || true)
+  outgoing_name=$(find_live_profile) || [[ $? -eq 1 ]] || die "Could not repair meta.json to identify the live login; not switching"
   if [[ -n "$outgoing_name" ]]; then
     sync_live_auth_to_profile_snapshot "$outgoing_name" 2>/dev/null || sync_status=$?
     [[ $sync_status -ne 2 ]] || die "Could not save the live auth.json to '$outgoing_name'; not switching (live auth left as it is)"
@@ -2933,6 +2907,30 @@ run_login_paste_callback() {
   return "$status"
 }
 
+# Codex ignores our lock. Check the actual displaced file, and never overwrite
+# another login that appears while the live path is empty.
+stash_live() {
+  mv "$AUTH_FILE" "$1" && chmod 600 "$1"
+}
+
+publish_login() {
+  [[ ! -d "$AUTH_FILE" ]] && ln "$1" "$AUTH_FILE" || return 1
+  rm -f "$1" || note "Could not remove extra copy at $1"
+}
+
+settle_add_stash() {
+  local saved_auth=$1 kept
+  # Discard the stash only when its login is saved, or was just renewed.
+  if { [[ -n "$ADD_OUTGOING" ]] && cmp -s "$ADD_STASH" "$(profile_auth_path "$ADD_OUTGOING")"; } \
+    || { auth_is_usable "$saved_auth" login && live_auth_matches_profile "$saved_auth" "$ADD_STASH" default; }; then
+    rm -f "$ADD_STASH"
+  elif kept=$(mktemp "$AUTH_FILE.untracked.XXXXXX") && mv -f "$ADD_STASH" "$kept"; then
+    note "Your previous login was not saved as any profile. It is kept at $kept"
+  else
+    note "Your previous login was not saved as any profile. It is kept at $ADD_STASH"
+  fi
+}
+
 add_profile() {
   local profile_name=$1
   local device_auth=${2:-0}  # 0 browser here, 1 device code, paste: browser elsewhere
@@ -2950,25 +2948,19 @@ add_profile() {
     scope=user
   fi
   if [[ -f "$AUTH_FILE" ]]; then
-    # The live tokens may have rotated since the snapshot was written: save the
-    # newest chain to the profile it belongs to (by identity) before codex
-    # login replaces auth.json.
-    outgoing=$(find_live_profile "$scope" || true)
-    ADD_OUTGOING=$outgoing
-    if [[ -n "$outgoing" ]]; then
-      local sync_status=0
-      sync_live_auth_to_profile_snapshot "$outgoing" "$scope" 2>/dev/null || sync_status=$?
-      [[ $sync_status -ne 2 ]] || die "Could not save the live auth.json to '$outgoing'; not starting login"
-    fi
     # Stable path (not mktemp): survives interrupts, and on_exit puts it back
     # if codex login is cancelled or killed so the live tokens are never
     # lost — this may be the only copy when the auth matched no profile.
     stash="$AUTH_FILE.pre-add"
     [[ ! -e "$stash" && ! -L "$stash" ]] || die "Previous login still at $stash; not starting login"
     ADD_STASH=$stash
-    mv "$AUTH_FILE" "$stash" || die "Could not stash $AUTH_FILE before login"
-    chmod 600 "$stash"
+    stash_live "$stash" || die "Could not stash $AUTH_FILE before login"
+    outgoing=$(AUTH_FILE="$stash" find_live_profile "$scope") || [[ $? -eq 1 ]] || die "Could not repair meta.json to identify the previous login; not starting login"
+    ADD_OUTGOING=$outgoing
     if [[ -n "$outgoing" ]]; then
+      local sync_status=0
+      AUTH_FILE="$stash" sync_live_auth_to_profile_snapshot "$outgoing" "$scope" 2>/dev/null || sync_status=$?
+      [[ $sync_status -ne 2 ]] || die "Could not save the stashed login to '$outgoing'; not starting login"
       note "Stashed current auth (profile '$outgoing') before login"
     else
       note "Stashed current auth.json before login (not saved as any profile)"
@@ -2976,6 +2968,7 @@ add_profile() {
   fi
 
   # Even a new name can resolve to a home after login.
+  [[ ! -e "$AUTH_FILE" ]] || die "Another login appeared; previous login kept at $stash"
   ADD_INCOMING=$(mktemp "$AUTH_FILE.unmatched.XXXXXX") \
     || die "Could not stage the incoming login; not starting login"
   local -a login_args=(login)
@@ -3022,7 +3015,10 @@ add_profile() {
     if ! is_homed "$profile_name" || ! live_auth_matches_profile "$incoming" "$meta" home; then
       die "Login does not match '$profile_name'; home unchanged"
     fi
-    [[ -z "$stash" ]] || mv -f "$stash" "$AUTH_FILE"
+    if [[ -n "$stash" ]] && ! publish_login "$stash"; then
+      ADD_INCOMING=""
+      die "Could not restore $stash; new login kept at $incoming"
+    fi
     if ! home_auth=$(profile_auth_path "$profile_name") || [[ -d "$home_auth" ]] || ! mv -f "$incoming" "$home_auth"; then
       die "Could not update home for '$profile_name'"  # on_exit retries, or says where the login is
     fi
@@ -3034,29 +3030,7 @@ add_profile() {
     note "Updated home for '$profile_name'"
     return 0
   fi
-  # Never let a sign-in with the wrong account replace a saved one. A damaged
-  # snapshot has nothing to lose, so add may repair it.
-  local saved_auth saved_meta
-  saved_auth=$(profile_auth_path "$profile_name")
-  saved_meta=$(profile_meta_path "$profile_name")
-  if auth_is_usable "$saved_auth"; then
-    ensure_meta "$profile_name" || true
-    live_auth_matches_profile "$AUTH_FILE" "$saved_meta" snapshot \
-      || die "You signed in with a different account than '$profile_name'; '$profile_name' unchanged. To reuse the name, first run: codex-auth remove $profile_name"
-  fi
   save_profile "$profile_name"
-  # Discard the stash only when its login is saved, or was just renewed.
-  if [[ -n "$stash" ]]; then
-    local kept
-    if [[ -n "$outgoing" ]] || live_auth_matches_profile "$stash" "$saved_meta"; then
-      rm -f "$stash"
-    elif kept=$(mktemp "$AUTH_FILE.untracked.XXXXXX") && mv -f "$stash" "$kept"; then
-      note "Your previous login was not saved as any profile. It is kept at $kept"
-    else
-      note "Your previous login was not saved as any profile. It is kept at $stash"
-    fi
-  fi
-  ADD_STASH=""
   # Last, because it can be slow and interrupted: nothing is left to undo.
   best_effort_refresh_usage "$profile_name"
   render_profile_line "$profile_name" "$profile_name"
@@ -3603,20 +3577,13 @@ sync_live_auth_to_profile_snapshot() {
 
 # Forget a failed token refresh once the profile holds a new login.
 clear_rotation_error() {
-  python3 -I -S -X utf8 - "$1" <<'PY' || true
-import json
-import sys
-from pathlib import Path
-
+  usage_python python3 -I -S -X utf8 - "$1" <<'PY' || true
 path = Path(sys.argv[1])
-try:
-    usage = json.loads(path.read_text())
-except Exception:
-    raise SystemExit(0)
-error = usage.get('lastRefreshError') if isinstance(usage, dict) else None
+usage = read_cache(path)
+error = usage.get('lastRefreshError')
 if isinstance(error, dict) and error.get('source') == 'refresh-tokens':
     del usage['lastRefreshError']
-    path.write_text(json.dumps(usage, indent=2, sort_keys=True), encoding='utf-8')
+    write_cache(path, usage)
 PY
 }
 
@@ -3673,13 +3640,14 @@ refuse_legacy_marker() {
 # account). Two names for one login share one single-use refresh token, so
 # bulk rotation spends it twice and kills one of them (SP-2644).
 login_saved_as_other() {
-  local name=$1 auth=${2:-$AUTH_FILE} other
+  local name=$1 auth=${2:-$AUTH_FILE} other path
   [[ -f "$auth" ]] || return 1
   while IFS= read -r other; do
-    [[ "$other" != "$name" && -f "$(profile_auth_path "$other")" ]] || continue
-    ensure_meta "$other" || true
-    if cmp -s "$auth" "$(profile_auth_path "$other")" \
-      || live_auth_matches_profile "$auth" "$(profile_meta_path "$other")"; then
+    path=$(profile_auth_path "$other") || continue
+    [[ "$other" != "$name" && -f "$path" ]] || continue
+    [[ ${3:-0} == 1 ]] || ensure_meta "$other" || true
+    if cmp -s "$auth" "$path" || live_auth_matches_profile "$auth" "$(profile_meta_path "$other")" \
+      || { [[ ${3:-0} == 1 ]] && ! is_homed "$other" && live_auth_matches_profile "$auth" "$path" preview; }; then
       printf '%s\n' "$other"
       return 0
     fi
@@ -3689,20 +3657,24 @@ login_saved_as_other() {
 
 # A renewed login is recognized by meta.json: rebuild one that is missing, damaged
 # or describes another account. Only a usable saved login may replace it. A homed
-# profile checks its identity against meta.json only.
+# profile checks its identity against meta.json only. Return 1 for a missing or
+# damaged snapshot (keep checking existing metadata), 2 for an I/O failure.
 ensure_meta() {
   local auth meta
   is_homed "$1" && return 0
   auth=$(profile_auth_path "$1")
+  [[ -f "$auth" ]] || return 1
   meta=$(profile_meta_path "$1")
   grep -q '"profileName"' "$meta" 2>/dev/null && live_auth_matches_profile "$auth" "$meta" snapshot && return 0
-  auth_is_usable "$auth" && write_meta_file "$1" "$auth" "$meta" 2>/dev/null
+  [[ -r "$auth" ]] || return 2
+  auth_is_usable "$auth" || return 1
+  write_meta_file "$1" "$auth" "$meta" 2>/dev/null || return 2
 }
 
 find_live_profile() {
   find_matching_profile && return 0
   [[ -f "$AUTH_FILE" ]] || return 1
-  local marker_name="" name
+  local marker_name="" name missing=1
   [[ -f "$CURRENT_PROFILE_FILE" ]] && marker_name=$(cat "$CURRENT_PROFILE_FILE")
   # The marker first; else the first profile whose account matches.
   while IFS= read -r name; do
@@ -3710,13 +3682,16 @@ find_live_profile() {
     # stops the commands that would overwrite its live tokens.
     [[ -n "$name" && "$name" != "." && "$name" != ".." && -d "$(profile_dir "$name")" ]] || continue
     is_homed "$name" && continue
-    ensure_meta "$name" || true
+    ensure_meta "$name" || [[ $? -eq 1 ]] || {
+      missing=2
+      continue
+    }
     if live_auth_matches_profile "$AUTH_FILE" "$(profile_meta_path "$name")" "${1:-auto}"; then
       printf '%s\n' "$name"
       return 0
     fi
   done < <([[ -z "$marker_name" ]] || printf '%s\n' "$marker_name"; list_profile_names)
-  return 1
+  return "$missing"
 }
 
 # Perform the same OAuth refresh grant the Codex CLI performs when its access
@@ -4045,6 +4020,11 @@ refresh_tokens_for_profile() {
   [[ -d "$(profile_dir "$profile_name")" ]] || die "Unknown profile '$profile_name'"
   local auth_path meta_path usage_path result status=0 error_file
   auth_path=$(profile_auth_path "$profile_name")
+  # Replacing either hard link now would strand the other on the spent login.
+  if ! is_homed "$profile_name" && [[ "$auth_path" -ef "$HOMES_DIR/$profile_name/auth.json" ]]; then
+    (home_command "$profile_name" >/dev/null) || return 1
+    auth_path=$(profile_auth_path "$profile_name") || return 1
+  fi
   meta_path=$(profile_meta_path "$profile_name")
   usage_path=$(profile_usage_path "$profile_name")
   # One damaged profile must not stop the others in a batch.
@@ -4066,7 +4046,7 @@ refresh_tokens_for_profile() {
   elif is_homed "$profile_name" || [[ ! -f "$AUTH_FILE" ]] || auth_is_older "$AUTH_FILE" "$auth_path"; then
     # An older live chain is spent already: never send it.
     status=3
-  else
+  elif ensure_meta "$profile_name" || [[ $? -eq 1 ]]; then
     # The rotated chain lands in the snapshot first, then live (SP-2629).
     result=$(refresh_tokens_python "$AUTH_FILE" "$mode" "$profile_name" "$auth_path" "$meta_path" 2>"$error_file") || status=$?
     if [[ $status -eq 0 && "$result" == *'"rotated"'* ]]; then
@@ -4077,6 +4057,9 @@ refresh_tokens_for_profile() {
       sync_live_auth_to_profile_snapshot "$profile_name" snapshot 2>"$error_file" || synced=$?
       [[ $synced -ne 2 ]] || status=1
     fi
+  else
+    status=1
+    printf "Could not rebuild meta.json for '%s'; nothing rotated\n" "$profile_name" > "$error_file"
   fi
   # Only an absent or demonstrably different live login permits snapshot rotation.
   if [[ $status -eq 3 ]]; then
@@ -4567,34 +4550,8 @@ PY
 }
 
 render_cron_jobs_table() {
-  local jobs_file=$1
-  local color_enabled=0
-  if color_output_enabled; then
-    color_enabled=1
-  fi
-
-  python3 -I -S -X utf8 - "$jobs_file" "$color_enabled" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-
-rows = []
-for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
-    line = line.strip()
-    if line:
-        rows.append(json.loads(line))
-
-color_enabled = sys.argv[2] == '1'
-
-
-def paint(text, style_name):
-    if not text or not color_enabled:
-        return text
-    style = os.environ.get(style_name, '')
-    return f"\033[{style}m{text}\033[0m" if style else text
-
-
+  render_python "$1" <<'PY'
+rows = read_rows(sys.argv[1])
 if not rows:
     print("No codex-auth touch cron jobs found.")
     print("Run: codex-auth cron setup")
@@ -5482,6 +5439,23 @@ update_self() {
   fi
 }
 
+version_python() {
+  {
+    command -p cat <<'PY'
+import re
+import sys
+
+def parse(value):
+    value = value.strip()
+    if not re.fullmatch(r'\d+(\.\d+)*', value):
+        return None
+    return tuple(int(part) for part in value.split('.'))
+
+PY
+    command -p cat
+  } | python3 -I -S -X utf8 - "$@"
+}
+
 # Print user-facing release notes for every version newer than $1, fetched
 # from $2/RELEASE_NOTES (tab-separated `version<TAB>message` lines). Shown on
 # update and on the update prompt so behavior changes reach users who never
@@ -5495,22 +5469,10 @@ print_release_notes_since() {
   local notes
   notes=$(curl -fsSL --connect-timeout 2 --max-time 4 "$from_base/RELEASE_NOTES" 2>/dev/null) || return 0
   [[ -n "$notes" ]] || return 0
-  CODEX_AUTH_RELEASE_NOTES="$notes" python3 -I -S -X utf8 - "$old_version" <<'PY' >&2 || true
+  CODEX_AUTH_RELEASE_NOTES="$notes" version_python "$old_version" <<'PY' >&2 || true
 import os
-import re
-import sys
 
-old_version = sys.argv[1]
-
-
-def parse(value):
-    value = value.strip()
-    if not re.fullmatch(r'\d+(\.\d+)*', value):
-        return None
-    return tuple(int(part) for part in value.split('.'))
-
-
-old = parse(old_version)
+old = parse(sys.argv[1])
 if old is None:
     raise SystemExit(0)
 
@@ -5531,25 +5493,9 @@ PY
 }
 
 is_newer_version() {
-  python3 -I -S -X utf8 - "$1" "$2" <<'PY'
-import re
-import sys
-
-current, candidate = sys.argv[1:3]
-
-
-def parse(value):
-    value = value.strip()
-    if not re.fullmatch(r'\d+(\.\d+)*', value):
-        return None
-    return tuple(int(part) for part in value.split('.'))
-
-
-cur = parse(current)
-cand = parse(candidate)
-if cur is None or cand is None:
-    raise SystemExit(1)
-raise SystemExit(0 if cand > cur else 1)
+  version_python "$1" "$2" <<'PY'
+cur, cand = map(parse, sys.argv[1:3])
+raise SystemExit(0 if cur is not None and cand is not None and cand > cur else 1)
 PY
 }
 
