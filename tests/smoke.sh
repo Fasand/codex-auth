@@ -764,6 +764,17 @@ PY
   assert_contains "$output" "Restored snapshot for 'fresh' has no refresh token"
 }
 
+test_token_status_skips_damaged_logins() (
+  setup_home_profiles
+  local output
+  create_profile_fixture "$CODEX_HOME" bad bad@example.com acct_bad
+  echo '{' > "$profiles/bad/auth.json"
+  ! output=$("$cli" token-status --all 2>"$HOME/errors") || fail "token-status ignored a damaged login"
+  [[ "$output" == *alpha@example.com* && "$output" == *beta@example.com* ]] || fail "token-status dropped healthy rows"
+  assert_contains "$(cat "$HOME/errors")" "bad"
+  assert_not_contains "$output" "bad"
+)
+
 test_token_status_reports_both_token_expirations() {
   local home_dir output
   home_dir=$(mktemp -d)
@@ -4808,6 +4819,8 @@ main() {
   echo "PASS: test_add_rollback_keeps_both_logins"
   test_cron_keeps_edits_during_confirmation
   echo "PASS: test_cron_keeps_edits_during_confirmation"
+  test_token_status_skips_damaged_logins
+  echo "PASS: test_token_status_skips_damaged_logins"
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
   test_help_mentions_refresh_alias_and_utc_flag
