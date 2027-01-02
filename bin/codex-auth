@@ -3484,19 +3484,21 @@ token_status_command() {
   ensure_dirs
   local target=${1:-}
   local use_utc=${2:-0}
-  local payload_file name active_name auth_path
+  local payload_file name active_name auth_path status=0
   payload_file=$(mktemp)
   active_name=$(find_live_profile user || true)
   [[ -n "$target" ]] || target="--all"
   if [[ "$target" == "--all" ]]; then
     while IFS= read -r name; do
       [[ -n "$name" ]] || continue
-      auth_path=$(profile_auth_path "$name")
+      auth_path=$(profile_auth_path "$name") || { status=1; continue; }
       if [[ ! -f "$auth_path" ]]; then
         note "$name: $(missing_login_message "$name" "$auth_path")"
-        continue
+        status=1
+      elif ! token_status_payload_json "$name" "$auth_path" "$use_utc" "$active_name" >> "$payload_file"; then
+        note "$name: could not read token status"
+        status=1
       fi
-      token_status_payload_json "$name" "$auth_path" "$use_utc" "$active_name" >> "$payload_file"
     done < <(list_profile_names)
   else
     validate_profile_name "$target"
@@ -3507,10 +3509,11 @@ token_status_command() {
   fi
   if [[ -s "$payload_file" ]]; then
     render_token_status_table "$payload_file"
-  else
+  elif [[ $status -eq 0 ]]; then
     note "No saved profiles in $PROFILES_DIR"
   fi
   rm -f "$payload_file"
+  return "$status"
 }
 
 sync_live_auth_to_profile_snapshot() {
