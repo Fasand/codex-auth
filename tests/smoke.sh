@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.9"
+EXPECTED_VERSION="0.15.10"
 
 # Inside tmux, the pickers would open a real fzf popup instead of the stub.
 unset TMUX TMUX_PANE
@@ -623,7 +623,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2026-12-27" ]] || fail "the current release is not first in the changelog"
+  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2027-01-02" ]] || fail "the current release is not first in the changelog"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
