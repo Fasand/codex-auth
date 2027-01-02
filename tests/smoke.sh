@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-EXPECTED_VERSION="0.15.9"
+EXPECTED_VERSION="0.15.10"
 
 # Inside tmux, the pickers would open a real fzf popup instead of the stub.
 unset TMUX TMUX_PANE
@@ -426,6 +426,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     fh.write(raw + "\n")
             Handler.consumed = True
             payload = json.dumps({"code": os.environ.get("MOCK_CONSUME_CODE", "reset"), "credit": {"id": "x"}, "windows_reset": 2}).encode("utf-8")
+            if "MOCK_CONSUME_REPLY" in os.environ:
+                payload = os.environ["MOCK_CONSUME_REPLY"].encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -621,7 +623,7 @@ test_install_script_avoids_unsafe_array_expansion_in_dependency_report() {
 test_changelog_tracks_the_current_release_newest_first() {
   local changelog
   changelog=$(cat "$ROOT_DIR/CHANGELOG.md")
-  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2026-12-27" ]] || fail "the current release is not first in the changelog"
+  [[ "$(grep -m1 '^## ' <<< "$changelog")" == "## $EXPECTED_VERSION - 2027-01-02" ]] || fail "the current release is not first in the changelog"
   assert_contains "$changelog" "## 0.2.2 - 2026-03-19"
   assert_contains "$(cat "$ROOT_DIR/README.md")" "Current version: \`$EXPECTED_VERSION\`"
 }
@@ -763,6 +765,17 @@ PY
     /bin/bash "$ROOT_DIR/bin/codex-auth" switch fresh 2>&1)
   assert_contains "$output" "Restored snapshot for 'fresh' has no refresh token"
 }
+
+test_token_status_skips_damaged_logins() (
+  setup_home_profiles
+  local output
+  create_profile_fixture "$CODEX_HOME" bad bad@example.com acct_bad
+  echo '{' > "$profiles/bad/auth.json"
+  ! output=$("$cli" token-status --all 2>"$HOME/errors") || fail "token-status ignored a damaged login"
+  [[ "$output" == *alpha@example.com* && "$output" == *beta@example.com* ]] || fail "token-status dropped healthy rows"
+  assert_contains "$(cat "$HOME/errors")" "bad"
+  assert_not_contains "$output" "bad"
+)
 
 test_token_status_reports_both_token_expirations() {
   local home_dir output
@@ -1391,6 +1404,27 @@ test_interrupted_add_installs_verified_home_renewal() (
   grep -q rotated_rt_renewed "$auth" || fail "did not use the renewed login"
 )
 
+test_add_rollback_keeps_both_logins() (
+  setup_home_profiles
+  make_login_stub
+  "$cli" home beta >/dev/null
+  create_profile_fixture "$HOME" other other@example.com acct_other
+  cp "$HOME/accounts/profiles/other/auth.json" "$HOME/incoming"
+  sed 's/rt_beta/rt_later/' "$homes/beta/auth.json" > "$HOME/later"
+  cat > "$HOME/mv" <<'SCRIPT'
+#!/bin/bash
+/bin/mv "$@" || exit 1
+if [[ ${!#} == *auth.json.unmatched.* ]]; then
+  cp "$HOME/later" "$CODEX_HOME/auth.json"
+fi
+SCRIPT
+  chmod +x "$HOME/mv"
+  ! PATH="$HOME:$PATH" "$cli" add beta >/dev/null 2>&1 || fail "add accepted a mismatched login"
+  cmp -s "$HOME/incoming" "$CODEX_HOME"/auth.json.unmatched.* || fail "rollback overwrote the staged login"
+  cmp -s "$HOME/later" "$CODEX_HOME"/auth.json.untracked.* || fail "rollback lost the later login"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "rollback did not restore the default"
+)
+
 test_home_add_rolls_back_staging_failures() (
   setup_home_profiles
   local output auth="$homes/beta/auth.json"
@@ -1851,6 +1885,33 @@ setup_cron_fixture() {
   create_profile_fixture "$CODEX_HOME" alpha alpha@example.com acct_alpha
   cli="$ROOT_DIR/bin/codex-auth"
 }
+
+test_cron_keeps_edits_during_confirmation() (
+  setup_cron_fixture
+  local output status=0
+  export CODEX_AUTH_CRONTAB_FILE="$HOME/crontab" CODEX_AUTH_FORCE_WHIPTAIL=1
+  printf '5 4 * * * echo keep\n' > "$HOME/job"
+  printf '%s\n' '#!/bin/bash' 'cat "$HOME/job" >> "$CODEX_AUTH_CRONTAB_FILE"' > "$HOME/whiptail"
+  chmod +x "$HOME/whiptail"
+  output=$(PATH="$HOME:$PATH" "$cli" cron add --time 08:30 2>&1) || status=$?
+  cmp -s "$HOME/job" "$HOME/crontab" || fail "cron overwrote a job added during confirmation"
+  [[ $status -ne 0 ]] || fail "cron reported success after a concurrent edit"
+  assert_contains "$output" "crontab changed"
+  assert_contains "$output" "again"
+
+  "$cli" cron add --time 08:30 --yes >/dev/null 2>&1
+  mkfifo "$HOME/reply"
+  "$cli" cron delete --all < "$HOME/reply" 2> "$HOME/prompt" &
+  local pid=$!
+  exec 7> "$HOME/reply"
+  wait_for_file "$HOME/prompt" || fail "missing delete prompt"
+  cat "$HOME/job" >> "$HOME/crontab"
+  cp "$HOME/crontab" "$HOME/before"
+  echo y >&7
+  exec 7>&-
+  ! wait "$pid" || fail "cron delete ignored an edit during confirmation"
+  cmp -s "$HOME/before" "$HOME/crontab" || fail "cron delete changed the edited crontab"
+)
 
 test_cron_edits_from_different_homes_share_one_lock() (
   setup_cron_fixture
@@ -4328,6 +4389,19 @@ test_cron_schedule_is_not_a_command() (
   done
 )
 
+test_reset_handles_non_object_replies() (
+  setup_home_profiles
+  local output
+  export MOCK_CONSUME_LOG="$HOME/consumed" MOCK_CONSUME_REPLY='[]'
+  start_home_mock
+  export CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits"
+  ! output=$("$cli" reset alpha --yes 2>&1) || fail "reset accepted a non-object reply"
+  [[ $(wc -l < "$MOCK_CONSUME_LOG") -eq 1 ]] || fail "expected exactly one consume call"
+  assert_contains "$output" "outcome unknown"
+  assert_contains "$output" "codex-auth refresh alpha"
+  assert_not_contains "$output" "Traceback"
+)
+
 test_reset_counts_only_real_credits() (
   setup_home_profiles
   local output counts
@@ -4519,6 +4593,20 @@ SCRIPT
   chmod +x "$HOME/mv"
   ! PATH="$HOME:$PATH" "$cli" switch beta >/dev/null 2>&1 || fail "ignored renewal"
   grep -qs rt_interrupted "$CODEX_HOME/auth.json" || fail "interrupted switch stranded the displaced login"
+)
+
+test_save_keeps_the_refresh_token() (
+  setup_home_profiles
+  local output snap="$profiles/alpha/auth.json" live="$CODEX_HOME/auth.json"
+  cp "$snap" "$HOME/before"
+  sed 's/,"refresh_token":"rt_alpha"//' "$snap" > "$live"
+  ! output=$("$cli" save alpha 2>&1) || fail "save replaced a complete login without a refresh token"
+  assert_contains "$output" "refresh token"
+  cmp -s "$HOME/before" "$snap" || fail "save changed the complete login"
+
+  sed 's/token_alpha/token_old/' "$live" > "$snap"
+  "$cli" save alpha >/dev/null 2>&1 || fail "save refused to update an incomplete login"
+  cmp -s "$live" "$snap" || fail "save did not update the incomplete login"
 )
 
 test_save_keeps_the_newer_login() (
@@ -4740,6 +4828,16 @@ test_touch_reports_a_renewed_refresh_token() (
 )
 
 main() {
+  test_save_keeps_the_refresh_token
+  echo "PASS: test_save_keeps_the_refresh_token"
+  test_add_rollback_keeps_both_logins
+  echo "PASS: test_add_rollback_keeps_both_logins"
+  test_cron_keeps_edits_during_confirmation
+  echo "PASS: test_cron_keeps_edits_during_confirmation"
+  test_token_status_skips_damaged_logins
+  echo "PASS: test_token_status_skips_damaged_logins"
+  test_reset_handles_non_object_replies
+  echo "PASS: test_reset_handles_non_object_replies"
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
   test_help_mentions_refresh_alias_and_utc_flag

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="0.15.9"
+APP_VERSION="0.15.10"
 # install.sh records the completion directory here, so update can reuse it.
 INSTALLED_COMPLETION_DIR=""
 export CODEX_AUTH_APP_VERSION="$APP_VERSION"
@@ -209,7 +209,14 @@ on_exit() {
   if [[ -n "$ADD_INCOMING" ]]; then
     # Both recovery paths are siblings of auth.json. Never copy on rollback.
     if [[ -f "$AUTH_FILE" && ( -z "$ADD_STASH" || -f "$ADD_STASH" ) ]]; then
-      if ! python3 -I -S -X utf8 - "$AUTH_FILE" "$ADD_INCOMING" <<'PY'
+      if [[ -s "$ADD_INCOMING" ]]; then
+        local displaced
+        if displaced=$(mktemp "$AUTH_FILE.untracked.XXXXXX") && stash_live "$displaced"; then
+          note "Later login kept at $displaced"
+        else
+          note "Could not move the later login safely; check $AUTH_FILE and $displaced"
+        fi
+      elif ! python3 -I -S -X utf8 - "$AUTH_FILE" "$ADD_INCOMING" <<'PY'
 import os
 import sys
 os.replace(sys.argv[1], sys.argv[2])
@@ -290,6 +297,8 @@ tokens = auth.get('tokens') or {}
 pair = [isinstance(tokens.get(k), str) and bool(tokens[k].strip()) for k in ('access_token', 'refresh_token')]
 if sys.argv[2] == 'login':
     sys.exit(not all(pair))
+if sys.argv[2] == 'refresh':
+    sys.exit(not pair[1])
 # An API key or another credential type counts too.
 other = [k for k, v in auth.items() if v and k not in ('tokens', 'auth_mode', 'last_refresh')]
 sys.exit(not (any(pair) or other))
@@ -2533,6 +2542,8 @@ save_profile() {
     elif [[ $renewed -eq 1 || -n "$ADD_INCOMING" ]] && auth_is_usable "$dir/auth.json"; then
       if ! ensure_meta "$profile_name" || ! live_auth_matches_profile "$staged" "$dir/meta.json" snapshot; then
         error="Could not verify the login or you signed in with a different account than '$profile_name'; '$profile_name' unchanged"
+      elif [[ -z "$ADD_INCOMING" ]] && ! auth_is_usable "$staged" refresh && auth_is_usable "$dir/auth.json" login; then
+        error="Cannot replace '$profile_name' with a login missing its refresh token; nothing changed"
       elif [[ -z "$ADD_INCOMING" ]]; then
         auth_is_older "$staged" "$dir/auth.json" || older=$?
         if [[ $older -eq 0 ]]; then
@@ -3140,11 +3151,13 @@ try:
     if credits:
         body['credit_id'] = credits[0]['id']
     result = call(list_url.rstrip('/') + '/consume', body)
+    if not isinstance(result, dict):
+        raise ValueError('expected a reset response object')
 except urllib.error.HTTPError as exc:
     raise SystemExit(f"codex-auth: reset for '{name}' failed: HTTP {exc.code}; run 'codex-auth refresh {name}' to check before trying again")
 except Exception as exc:
     raise SystemExit(f"codex-auth: reset for '{name}' outcome unknown ({exc.__class__.__name__}); run 'codex-auth refresh {name}' to check before trying again")
-code = result.get('code') if isinstance(result, dict) else None
+code = result.get('code')
 if not isinstance(code, str) or not re.fullmatch('[a-z_]{1,40}', code):
     code = 'unreadable reply'  # never repeat the server's text
 expires = f", credit expiring {credits[0].get('expires_at')}" if credits else ''
@@ -3473,19 +3486,21 @@ token_status_command() {
   ensure_dirs
   local target=${1:-}
   local use_utc=${2:-0}
-  local payload_file name active_name auth_path
+  local payload_file name active_name auth_path status=0
   payload_file=$(mktemp)
   active_name=$(find_live_profile user || true)
   [[ -n "$target" ]] || target="--all"
   if [[ "$target" == "--all" ]]; then
     while IFS= read -r name; do
       [[ -n "$name" ]] || continue
-      auth_path=$(profile_auth_path "$name")
+      auth_path=$(profile_auth_path "$name") || { status=1; continue; }
       if [[ ! -f "$auth_path" ]]; then
         note "$name: $(missing_login_message "$name" "$auth_path")"
-        continue
+        status=1
+      elif ! token_status_payload_json "$name" "$auth_path" "$use_utc" "$active_name" >> "$payload_file"; then
+        note "$name: could not read token status"
+        status=1
       fi
-      token_status_payload_json "$name" "$auth_path" "$use_utc" "$active_name" >> "$payload_file"
     done < <(list_profile_names)
   else
     validate_profile_name "$target"
@@ -3496,10 +3511,11 @@ token_status_command() {
   fi
   if [[ -s "$payload_file" ]]; then
     render_token_status_table "$payload_file"
-  else
+  elif [[ $status -eq 0 ]]; then
     note "No saved profiles in $PROFILES_DIR"
   fi
   rm -f "$payload_file"
+  return "$status"
 }
 
 sync_live_auth_to_profile_snapshot() {
@@ -4457,7 +4473,12 @@ cron_read_current() {
 }
 
 cron_install_file() {
-  local source_file=$1
+  local source_file=$1 original=$2
+  # Other programs do not take our lock.
+  if ! cron_read_current | cmp -s "$original" -; then
+    rm -f "$@"
+    die "The crontab changed or could not be verified; nothing was installed. Run the command again."
+  fi
   if [[ -n "${CODEX_AUTH_CRONTAB_FILE:-}" ]]; then
     cp "$source_file" "$CODEX_AUTH_CRONTAB_FILE"
     return 0
@@ -4944,7 +4965,7 @@ cron_install_job_locked() {
 
   # The job's own redirect fails before codex-auth starts if this is missing.
   mkdir -p "$(dirname -- "$CRON_LOG_FILE")"
-  cron_install_file "$new_crontab_file"
+  cron_install_file "$new_crontab_file" "$crontab_file"
   rm -f "$crontab_file" "$new_crontab_file"
   note "Installed codex-auth touch cron job '$job_id'"
 }
@@ -5221,13 +5242,11 @@ cron_confirm_delete() {
 }
 
 cron_delete_jobs_locked() {
-  local delete_all=$1
-  shift
-  local crontab_file new_crontab_file deleted_file
-  crontab_file=$(mktemp)
+  local crontab_file=$1 delete_all=$2
+  shift 2
+  local new_crontab_file deleted_file
   new_crontab_file=$(mktemp)
   deleted_file=$(mktemp)
-  cron_read_current > "$crontab_file"
 
   cron_blocks_python delete "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "$@"
 
@@ -5239,7 +5258,7 @@ cron_delete_jobs_locked() {
     die "No matching codex-auth touch cron job found"
   fi
 
-  cron_install_file "$new_crontab_file"
+  cron_install_file "$new_crontab_file" "$crontab_file" "$deleted_file"
   local deleted_id
   while IFS= read -r deleted_id; do
     [[ -n "$deleted_id" ]] || continue
@@ -5291,8 +5310,7 @@ cron_delete_command() {
         return 1
       }
     fi
-    rm -f "$crontab_file"
-    cron_with_lock cron_delete_jobs_locked 1
+    cron_with_lock cron_delete_jobs_locked "$crontab_file" 1
     return $?
   fi
 
@@ -5303,8 +5321,7 @@ cron_delete_command() {
       return 1
     }
   fi
-  rm -f "$crontab_file"
-  cron_with_lock cron_delete_jobs_locked 0 "$target"
+  cron_with_lock cron_delete_jobs_locked "$crontab_file" 0 "$target"
 }
 
 cron_run_command() {

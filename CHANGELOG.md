@@ -2,6 +2,14 @@
 
 Newest releases go at the top.
 
+## 0.15.10 - 2027-01-02
+
+- `save` refuses to replace a complete login with one missing its refresh token.
+- If `add` rolls back, it keeps both the staged login and any login that arrived later.
+- Cron setup, add and delete stop if the crontab changed while the edit was pending.
+- `token-status` lists healthy profiles, names unreadable ones on stderr and exits with a failure if it skipped any.
+- `reset` reports an unknown outcome for a non-object reply and tells you to check usage without retrying the request.
+
 ## 0.15.9 - 2026-12-27
 
 - `add` saves the login it actually moved. A failed current-profile marker no longer blocks the next addition.
