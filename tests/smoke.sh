@@ -426,6 +426,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     fh.write(raw + "\n")
             Handler.consumed = True
             payload = json.dumps({"code": os.environ.get("MOCK_CONSUME_CODE", "reset"), "credit": {"id": "x"}, "windows_reset": 2}).encode("utf-8")
+            if "MOCK_CONSUME_REPLY" in os.environ:
+                payload = os.environ["MOCK_CONSUME_REPLY"].encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -4387,6 +4389,19 @@ test_cron_schedule_is_not_a_command() (
   done
 )
 
+test_reset_handles_non_object_replies() (
+  setup_home_profiles
+  local output
+  export MOCK_CONSUME_LOG="$HOME/consumed" MOCK_CONSUME_REPLY='[]'
+  start_home_mock
+  export CODEX_AUTH_USAGE_URL="${CODEX_AUTH_USAGE_URL}-unused" CODEX_AUTH_RESET_CREDITS_URL="${CODEX_AUTH_USAGE_URL%/*}/reset-credits"
+  ! output=$("$cli" reset alpha --yes 2>&1) || fail "reset accepted a non-object reply"
+  [[ $(wc -l < "$MOCK_CONSUME_LOG") -eq 1 ]] || fail "expected exactly one consume call"
+  assert_contains "$output" "outcome unknown"
+  assert_contains "$output" "codex-auth refresh alpha"
+  assert_not_contains "$output" "Traceback"
+)
+
 test_reset_counts_only_real_credits() (
   setup_home_profiles
   local output counts
@@ -4821,6 +4836,8 @@ main() {
   echo "PASS: test_cron_keeps_edits_during_confirmation"
   test_token_status_skips_damaged_logins
   echo "PASS: test_token_status_skips_damaged_logins"
+  test_reset_handles_non_object_replies
+  echo "PASS: test_reset_handles_non_object_replies"
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
   test_help_mentions_refresh_alias_and_utc_flag
