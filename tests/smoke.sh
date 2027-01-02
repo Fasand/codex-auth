@@ -1391,6 +1391,27 @@ test_interrupted_add_installs_verified_home_renewal() (
   grep -q rotated_rt_renewed "$auth" || fail "did not use the renewed login"
 )
 
+test_add_rollback_keeps_both_logins() (
+  setup_home_profiles
+  make_login_stub
+  "$cli" home beta >/dev/null
+  create_profile_fixture "$HOME" other other@example.com acct_other
+  cp "$HOME/accounts/profiles/other/auth.json" "$HOME/incoming"
+  sed 's/rt_beta/rt_later/' "$homes/beta/auth.json" > "$HOME/later"
+  cat > "$HOME/mv" <<'SCRIPT'
+#!/bin/bash
+/bin/mv "$@" || exit 1
+if [[ ${!#} == *auth.json.unmatched.* ]]; then
+  cp "$HOME/later" "$CODEX_HOME/auth.json"
+fi
+SCRIPT
+  chmod +x "$HOME/mv"
+  ! PATH="$HOME:$PATH" "$cli" add beta >/dev/null 2>&1 || fail "add accepted a mismatched login"
+  cmp -s "$HOME/incoming" "$CODEX_HOME"/auth.json.unmatched.* || fail "rollback overwrote the staged login"
+  cmp -s "$HOME/later" "$CODEX_HOME"/auth.json.untracked.* || fail "rollback lost the later login"
+  cmp -s "$profiles/alpha/auth.json" "$CODEX_HOME/auth.json" || fail "rollback did not restore the default"
+)
+
 test_home_add_rolls_back_staging_failures() (
   setup_home_profiles
   local output auth="$homes/beta/auth.json"
@@ -4756,6 +4777,8 @@ test_touch_reports_a_renewed_refresh_token() (
 main() {
   test_save_keeps_the_refresh_token
   echo "PASS: test_save_keeps_the_refresh_token"
+  test_add_rollback_keeps_both_logins
+  echo "PASS: test_add_rollback_keeps_both_logins"
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
   test_help_mentions_refresh_alias_and_utc_flag
