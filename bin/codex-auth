@@ -290,6 +290,8 @@ tokens = auth.get('tokens') or {}
 pair = [isinstance(tokens.get(k), str) and bool(tokens[k].strip()) for k in ('access_token', 'refresh_token')]
 if sys.argv[2] == 'login':
     sys.exit(not all(pair))
+if sys.argv[2] == 'refresh':
+    sys.exit(not pair[1])
 # An API key or another credential type counts too.
 other = [k for k, v in auth.items() if v and k not in ('tokens', 'auth_mode', 'last_refresh')]
 sys.exit(not (any(pair) or other))
@@ -2533,6 +2535,8 @@ save_profile() {
     elif [[ $renewed -eq 1 || -n "$ADD_INCOMING" ]] && auth_is_usable "$dir/auth.json"; then
       if ! ensure_meta "$profile_name" || ! live_auth_matches_profile "$staged" "$dir/meta.json" snapshot; then
         error="Could not verify the login or you signed in with a different account than '$profile_name'; '$profile_name' unchanged"
+      elif [[ -z "$ADD_INCOMING" ]] && ! auth_is_usable "$staged" refresh && auth_is_usable "$dir/auth.json" login; then
+        error="Cannot replace '$profile_name' with a login missing its refresh token; nothing changed"
       elif [[ -z "$ADD_INCOMING" ]]; then
         auth_is_older "$staged" "$dir/auth.json" || older=$?
         if [[ $older -eq 0 ]]; then
