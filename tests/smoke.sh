@@ -1873,6 +1873,33 @@ setup_cron_fixture() {
   cli="$ROOT_DIR/bin/codex-auth"
 }
 
+test_cron_keeps_edits_during_confirmation() (
+  setup_cron_fixture
+  local output status=0
+  export CODEX_AUTH_CRONTAB_FILE="$HOME/crontab" CODEX_AUTH_FORCE_WHIPTAIL=1
+  printf '5 4 * * * echo keep\n' > "$HOME/job"
+  printf '%s\n' '#!/bin/bash' 'cat "$HOME/job" >> "$CODEX_AUTH_CRONTAB_FILE"' > "$HOME/whiptail"
+  chmod +x "$HOME/whiptail"
+  output=$(PATH="$HOME:$PATH" "$cli" cron add --time 08:30 2>&1) || status=$?
+  cmp -s "$HOME/job" "$HOME/crontab" || fail "cron overwrote a job added during confirmation"
+  [[ $status -ne 0 ]] || fail "cron reported success after a concurrent edit"
+  assert_contains "$output" "crontab changed"
+  assert_contains "$output" "again"
+
+  "$cli" cron add --time 08:30 --yes >/dev/null 2>&1
+  mkfifo "$HOME/reply"
+  "$cli" cron delete --all < "$HOME/reply" 2> "$HOME/prompt" &
+  local pid=$!
+  exec 7> "$HOME/reply"
+  wait_for_file "$HOME/prompt" || fail "missing delete prompt"
+  cat "$HOME/job" >> "$HOME/crontab"
+  cp "$HOME/crontab" "$HOME/before"
+  echo y >&7
+  exec 7>&-
+  ! wait "$pid" || fail "cron delete ignored an edit during confirmation"
+  cmp -s "$HOME/before" "$HOME/crontab" || fail "cron delete changed the edited crontab"
+)
+
 test_cron_edits_from_different_homes_share_one_lock() (
   setup_cron_fixture
   local n holder output pids=()
@@ -4779,6 +4806,8 @@ main() {
   echo "PASS: test_save_keeps_the_refresh_token"
   test_add_rollback_keeps_both_logins
   echo "PASS: test_add_rollback_keeps_both_logins"
+  test_cron_keeps_edits_during_confirmation
+  echo "PASS: test_cron_keeps_edits_during_confirmation"
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
   test_help_mentions_refresh_alias_and_utc_flag
