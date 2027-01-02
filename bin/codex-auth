@@ -209,7 +209,14 @@ on_exit() {
   if [[ -n "$ADD_INCOMING" ]]; then
     # Both recovery paths are siblings of auth.json. Never copy on rollback.
     if [[ -f "$AUTH_FILE" && ( -z "$ADD_STASH" || -f "$ADD_STASH" ) ]]; then
-      if ! python3 -I -S -X utf8 - "$AUTH_FILE" "$ADD_INCOMING" <<'PY'
+      if [[ -s "$ADD_INCOMING" ]]; then
+        local displaced
+        if displaced=$(mktemp "$AUTH_FILE.untracked.XXXXXX") && stash_live "$displaced"; then
+          note "Later login kept at $displaced"
+        else
+          note "Could not move the later login safely; check $AUTH_FILE and $displaced"
+        fi
+      elif ! python3 -I -S -X utf8 - "$AUTH_FILE" "$ADD_INCOMING" <<'PY'
 import os
 import sys
 os.replace(sys.argv[1], sys.argv[2])
