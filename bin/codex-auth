@@ -4468,7 +4468,12 @@ cron_read_current() {
 }
 
 cron_install_file() {
-  local source_file=$1
+  local source_file=$1 original=$2
+  # Other programs do not take our lock.
+  if ! cron_read_current | cmp -s "$original" -; then
+    rm -f "$@"
+    die "The crontab changed or could not be verified; nothing was installed. Run the command again."
+  fi
   if [[ -n "${CODEX_AUTH_CRONTAB_FILE:-}" ]]; then
     cp "$source_file" "$CODEX_AUTH_CRONTAB_FILE"
     return 0
@@ -4955,7 +4960,7 @@ cron_install_job_locked() {
 
   # The job's own redirect fails before codex-auth starts if this is missing.
   mkdir -p "$(dirname -- "$CRON_LOG_FILE")"
-  cron_install_file "$new_crontab_file"
+  cron_install_file "$new_crontab_file" "$crontab_file"
   rm -f "$crontab_file" "$new_crontab_file"
   note "Installed codex-auth touch cron job '$job_id'"
 }
@@ -5232,13 +5237,11 @@ cron_confirm_delete() {
 }
 
 cron_delete_jobs_locked() {
-  local delete_all=$1
-  shift
-  local crontab_file new_crontab_file deleted_file
-  crontab_file=$(mktemp)
+  local crontab_file=$1 delete_all=$2
+  shift 2
+  local new_crontab_file deleted_file
   new_crontab_file=$(mktemp)
   deleted_file=$(mktemp)
-  cron_read_current > "$crontab_file"
 
   cron_blocks_python delete "$crontab_file" "$new_crontab_file" "$deleted_file" "$delete_all" "$@"
 
@@ -5250,7 +5253,7 @@ cron_delete_jobs_locked() {
     die "No matching codex-auth touch cron job found"
   fi
 
-  cron_install_file "$new_crontab_file"
+  cron_install_file "$new_crontab_file" "$crontab_file" "$deleted_file"
   local deleted_id
   while IFS= read -r deleted_id; do
     [[ -n "$deleted_id" ]] || continue
@@ -5302,8 +5305,7 @@ cron_delete_command() {
         return 1
       }
     fi
-    rm -f "$crontab_file"
-    cron_with_lock cron_delete_jobs_locked 1
+    cron_with_lock cron_delete_jobs_locked "$crontab_file" 1
     return $?
   fi
 
@@ -5314,8 +5316,7 @@ cron_delete_command() {
       return 1
     }
   fi
-  rm -f "$crontab_file"
-  cron_with_lock cron_delete_jobs_locked 0 "$target"
+  cron_with_lock cron_delete_jobs_locked "$crontab_file" 0 "$target"
 }
 
 cron_run_command() {
