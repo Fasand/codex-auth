@@ -4521,6 +4521,20 @@ SCRIPT
   grep -qs rt_interrupted "$CODEX_HOME/auth.json" || fail "interrupted switch stranded the displaced login"
 )
 
+test_save_keeps_the_refresh_token() (
+  setup_home_profiles
+  local output snap="$profiles/alpha/auth.json" live="$CODEX_HOME/auth.json"
+  cp "$snap" "$HOME/before"
+  sed 's/,"refresh_token":"rt_alpha"//' "$snap" > "$live"
+  ! output=$("$cli" save alpha 2>&1) || fail "save replaced a complete login without a refresh token"
+  assert_contains "$output" "refresh token"
+  cmp -s "$HOME/before" "$snap" || fail "save changed the complete login"
+
+  sed 's/token_alpha/token_old/' "$live" > "$snap"
+  "$cli" save alpha >/dev/null 2>&1 || fail "save refused to update an incomplete login"
+  cmp -s "$live" "$snap" || fail "save did not update the incomplete login"
+)
+
 test_save_keeps_the_newer_login() (
   setup_home_profiles
   local output live="$CODEX_HOME/auth.json" snap="$profiles/alpha/auth.json"
@@ -4740,6 +4754,8 @@ test_touch_reports_a_renewed_refresh_token() (
 )
 
 main() {
+  test_save_keeps_the_refresh_token
+  echo "PASS: test_save_keeps_the_refresh_token"
   test_install_help_mentions_dependency_flags
   test_help_mentions_update_command
   test_help_mentions_refresh_alias_and_utc_flag
